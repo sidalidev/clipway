@@ -39,8 +39,8 @@ export function device(name = "MacBook Air", kind = "mac") {
  * next(kind) resolves with the next frame of that kind (any kind when omitted), or rejects after
  * a timeout. closed resolves with { code, reason }.
  */
-export function client(url, protocols, { timeout = 5000 } = {}) {
-  const ws = new WebSocket(url, protocols, { maxPayload: 8 * MIB });
+export function client(url, protocols, { timeout = 5000, headers } = {}) {
+  const ws = new WebSocket(url, protocols, { maxPayload: 8 * MIB, headers });
   const received = [];
   const waiting = [];
   ws.on("message", (d) => {

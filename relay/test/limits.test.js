@@ -23,6 +23,9 @@ test("default limits match the protocol", () => {
   assert.equal(LIMITS.requestsPerMinute, 60);
   assert.equal(LIMITS.connectionsPerIp, 20);
   assert.equal(LIMITS.connections, 10_000);
+  assert.equal(LIMITS.chains, 20_000);
+  assert.equal(LIMITS.chainsPerIp, 64);
+  assert.equal(LIMITS.bytesPerIp, 36 * MIB);
   assert.equal(LIMITS.syncTimeout, 10_000);
 });
 
@@ -202,20 +205,98 @@ test("4 uploads in progress and 9 MiB in progress per connection (quota)", async
   mac2.ws.close();
 });
 
-test("when the relay's memory is full, new uploads are busy until room is made", async (t) => {
-  const r = await relay(t, { maxTotalBytes: 1000 });
-  const k = chainKeys();
-  const mac = await connect(r, k);
-  await sendText(mac, k, "fits", 1);
-  upload(mac, k, { type: "text", content: Buffer.from("does not fit") }, 2);
-  const e = await mac.next("error");
-  assert.deepEqual([e.ref, e.code], [2, "busy"]);
-  const phone = await connect(r, k);
-  phone.send({ kind: "ack", seq: 1 });
-  await mac.next("delivered");
-  await sendText(mac, k, "fits now", 3);
+test("when the relay's memory is full, its oldest items make room; only uploads in progress make it busy", async (t) => {
+  const r = await relay(t, { maxTotalBytes: 1500 });
+  const a = chainKeys();
+  const b = chainKeys();
+  const macA = await connect(r, a);
+  await sendText(macA, a, "first, from another chain", 1);
+  macA.ws.close();
+  const macB = await connect(r, b);
+  await sendText(macB, b, "second", 1);
+  // The relay is full: the oldest item of the relay (chain a's) is evicted, not the new one refused.
+  await sendText(macB, b, "third", 2);
+  let h = await r.health();
+  assert.equal(h.items, 2);
+  assert.ok(h.bytes <= 1500);
+  const phoneA = await connect(r, a);
+  assert.equal(phoneA.backlogItems.length, 0);
+  // Room held by an upload in progress cannot be evicted: busy.
+  macB.send({ kind: "item", ref: 3, part: 0, parts: 2, blob: fakeBlob(1000) });
+  await sleep(30);
+  upload(macB, b, { type: "text", content: Buffer.from("does not fit") }, 4);
+  const e = await macB.next("error");
+  assert.deepEqual([e.ref, e.code], [4, "busy"]);
+  for (const c of [macB, phoneA]) c.ws.close();
+});
+
+/** A client that the relay sees from `address` (relay started with trustProxy). */
+function clientFrom(r, keys, address) {
+  return client(r.ws, keys.protocols, { headers: { "X-Forwarded-For": address } });
+}
+
+async function connectFrom(r, keys, address) {
+  const c = clientFrom(r, keys, address);
+  await c.opened;
+  await c.next("welcome");
+  c.send({ kind: "sync", epoch: "", after: 0 });
+  await c.next("synced");
+  return c;
+}
+
+test("stored bytes per IP: an address's own oldest items make room, other addresses keep theirs", async (t) => {
+  const r = await relay(t, { trustProxy: true, limits: { bytesPerIp: 1500 } });
+  const mine = chainKeys();
+  const k1 = chainKeys();
+  const k2 = chainKeys();
+  const own = await connectFrom(r, mine, "198.51.100.7");
+  await sendText(own, mine, "kept", 1);
+  // One attacker address, two chains: past 1500 bytes, its oldest items go, whichever chain.
+  const x1 = await connectFrom(r, k1, "2001:db8:1:2::1");
+  const x2 = await connectFrom(r, k2, "2001:db8:1:2:ffff::9");
+  await sendText(x1, k1, "a", 1);
+  await sendText(x2, k2, "b", 1);
+  await sendText(x2, k2, "c", 2);
+  assert.equal((await r.health()).items, 3);
+  const check = await connectFrom(r, k1, "203.0.113.1");
+  assert.equal(check.drain("item").length, 0);
+  // The other address's item is still there.
+  const phone = await connectFrom(r, mine, "198.51.100.8");
+  assert.equal(phone.drain("item").length, 1);
+  // Uploads in progress count too: beyond the quota, quota.
+  x1.send({ kind: "item", ref: 7, part: 0, parts: 2, blob: fakeBlob(1100) });
+  await sleep(30);
+  x2.send({ kind: "item", ref: 8, part: 0, parts: 2, blob: fakeBlob(600) });
+  const e = await x2.next("error");
+  assert.deepEqual([e.ref, e.code], [8, "quota"]);
+  for (const c of [own, x1, x2, check, phone]) c.ws.close();
+});
+
+test("chains created per IP are limited, and a relay full of chains evicts the oldest idle one", async (t) => {
+  const r = await relay(t, { trustProxy: true, limits: { chainsPerIp: 2 } });
+  const a = await connectFrom(r, chainKeys(), "2001:db8:5:6::1");
+  const b = await connectFrom(r, chainKeys(), "2001:db8:5:6::2");
+  await assert.rejects(clientFrom(r, chainKeys(), "2001:db8:5:6::3").opened, (e) => e.status === 429);
+  // Another /64 is not affected.
+  const c = await connectFrom(r, chainKeys(), "2001:db8:5:7::1");
+  for (const x of [a, b, c]) x.ws.close();
+  await sleep(30);
+
+  const full = await relay(t, { limits: { chains: 1 } });
+  const old = chainKeys();
+  const mac = await connect(full, old);
+  await sendText(mac, old, "waits for the phone", 1);
   mac.ws.close();
-  phone.ws.close();
+  await mac.closed;
+  await sleep(30);
+  // The only chain has nobody connected: a new chain takes its place.
+  const fresh = chainKeys();
+  const d = await connect(full, fresh);
+  assert.equal((await full.health()).chains, 1);
+  assert.equal((await full.health()).items, 0);
+  // Now every chain has a device connected: 503.
+  await assert.rejects(client(full.ws, chainKeys().protocols).opened, (x) => x.status === 503);
+  d.ws.close();
 });
 
 test("an upload that never completes is dropped (incomplete), and its memory is freed", async (t) => {

@@ -35,7 +35,7 @@
 import http from "node:http";
 import { isIP } from "node:net";
 import { readFileSync, createReadStream, lstatSync } from "node:fs";
-import { randomBytes, timingSafeEqual } from "node:crypto";
+import { randomBytes, timingSafeEqual, createHmac } from "node:crypto";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { WebSocketServer, WebSocket } from "ws";
@@ -92,8 +92,18 @@ export const LIMITS = Object.freeze({
   /** Open WebSocket connections per IP, and in total. */
   connectionsPerIp: 20,
   connections: 10_000,
-  /** Chains the relay holds at once (connected or with items waiting). */
+  /**
+   * Chains the relay holds at once (connected or with items waiting). When it is reached, a new
+   * chain makes room by evicting the chain with no device connected that the relay has held longest.
+   */
   chains: 20_000,
+  /** Chains created per IP (IPv6 /64) that the relay holds at once. */
+  chainsPerIp: 64,
+  /**
+   * Bytes (enc) per IP (IPv6 /64): items it uploaded still queued, and its uploads in progress.
+   * Beyond, its own oldest items are evicted first, then `quota`.
+   */
+  bytesPerIp: 36 * MIB,
   /** A device must send sync this soon after welcome. */
   syncTimeout: 10_000,
   /** Malformed frames tolerated on one connection before it is closed with 4002. */
@@ -281,7 +291,7 @@ export function start(options = {}) {
   const log = (...t) => write(console.log, t);
   const logError = (...t) => write(console.error, ["error:", ...t]);
 
-  /** id -> { id, epoch, sockets: Set<WebSocket>, queue: Item[] (seq order), seq, bytes } */
+  /** id -> { id, epoch, owner, sockets: Set<WebSocket>, queue: Item[] (seq order), seq, bytes } */
   const chains = new Map();
   /** Chain ids the relay held and forgot since it started: they get a fresh epoch when they come back. */
   const forgotten = new Set();
@@ -297,6 +307,33 @@ export function start(options = {}) {
   const perIp = limiter(L.requestsPerMinute);
   const openPerIp = new Map();
   let openTotal = 0;
+  /** Every queued item of the relay, oldest first (completion order): the global eviction order. */
+  const allItems = new Set();
+  /**
+   * Address tag -> { bytes (queued and in progress), chains (created and held), items: Set (oldest
+   * first) }: the per-IP quotas. Deleted as soon as it holds nothing.
+   */
+  const owners = new Map();
+  /**
+   * Addresses are kept in memory as a keyed hash, the key drawn at start and never written: the
+   * relay's memory holds no address in clear, and nothing links them across restarts.
+   */
+  const ipSalt = randomBytes(32);
+  const tag = (key) => createHmac("sha256", ipSalt).update(key).digest("base64url").slice(0, 22);
+
+  function owner(t) {
+    let w = owners.get(t);
+    if (!w) {
+      w = { bytes: 0, chains: 0, items: new Set() };
+      owners.set(t, w);
+    }
+    return w;
+  }
+
+  function releaseOwner(t) {
+    const w = owners.get(t);
+    if (w && w.bytes <= 0 && w.chains <= 0 && w.items.size === 0) owners.delete(t);
+  }
 
   /** The chain record of an id, compared again in constant time after the map lookup. */
   function findChain(id) {
@@ -305,20 +342,46 @@ export function start(options = {}) {
     return timingSafeEqual(Buffer.from(c.id, "latin1"), Buffer.from(id, "latin1")) ? c : null;
   }
 
-  function chain(id) {
+  function chain(id, ip) {
     let c = findChain(id);
     if (!c) {
       const seen = forgottenFull || forgotten.has(id);
-      c = { id, epoch: seen ? randomBytes(8).toString("hex") : epoch, sockets: new Set(), queue: [], seq: 0, bytes: 0 };
+      c = { id, epoch: seen ? randomBytes(8).toString("hex") : epoch, owner: ip, sockets: new Set(), queue: [], seq: 0, bytes: 0 };
       chains.set(id, c);
+      owner(ip).chains += 1;
     }
     return c;
   }
 
-  function forgetIfEmpty(c) {
-    if (c.sockets.size > 0 || c.queue.length > 0 || chains.get(c.id) !== c) return;
+  /** Removes a chain record (its queue must be empty) and frees its place in its creator's quota. */
+  function dropChain(c) {
+    if (chains.get(c.id) !== c) return;
     chains.delete(c.id);
     remember(c.id);
+    const w = owners.get(c.owner);
+    if (w) {
+      w.chains -= 1;
+      releaseOwner(c.owner);
+    }
+  }
+
+  function forgetIfEmpty(c) {
+    if (c.sockets.size > 0 || c.queue.length > 0) return;
+    dropChain(c);
+  }
+
+  /**
+   * Relay full of chains: evicts the chain with no device connected that the relay has held longest
+   * (its items are dropped). False if every chain has a device connected.
+   */
+  function evictIdleChain() {
+    for (const c of chains.values()) {
+      if (c.sockets.size > 0) continue;
+      while (c.queue.length) dropItem(c, 0, "evicted");
+      dropChain(c);
+      return true;
+    }
+    return false;
   }
 
   function remember(id) {
@@ -352,8 +415,48 @@ export function start(options = {}) {
     const [it] = c.queue.splice(index, 1);
     c.bytes -= it.bytes;
     stored -= it.bytes;
+    allItems.delete(it);
+    const w = owners.get(it.owner);
+    if (w) {
+      w.bytes -= it.bytes;
+      w.items.delete(it);
+      releaseOwner(it.owner);
+    }
     if (counter) stats[counter] += 1;
     return it;
+  }
+
+  /** Evicts one queued item wherever it is, then forgets its chain if nothing is left in it. */
+  function evict(it) {
+    const c = it.chain;
+    const i = c.queue.indexOf(it);
+    if (i < 0) {
+      allItems.delete(it);
+      owners.get(it.owner)?.items.delete(it);
+      return;
+    }
+    dropItem(c, i, "evicted");
+    forgetIfEmpty(c);
+  }
+
+  /**
+   * Room for `size` more bytes from the address `ip`: its own oldest items make room first, up to its
+   * quota, then the oldest items of the relay, up to the global memory. Returns null, or the error
+   * to answer. Uploads in progress are never evicted.
+   */
+  function makeRoom(ip, size) {
+    const w = owner(ip);
+    while (w.bytes + size > L.bytesPerIp && w.items.size) evict(w.items.values().next().value);
+    if (w.bytes + size > L.bytesPerIp) {
+      releaseOwner(ip);
+      return ["quota", "too much stored from this address, try again later"];
+    }
+    while (stored + pending + size > o.maxTotalBytes && allItems.size) evict(allItems.values().next().value);
+    if (stored + pending + size > o.maxTotalBytes) {
+      releaseOwner(ip);
+      return ["busy", "relay full, try again later"];
+    }
+    return null;
   }
 
   function purgeExpired(c, now = Date.now()) {
@@ -382,10 +485,10 @@ export function start(options = {}) {
       const xff = req.headers["x-forwarded-for"];
       if (typeof xff === "string" && xff.trim()) {
         const list = xff.split(",").map((s) => s.trim()).filter(Boolean);
-        if (list.length) return ipKey(list[list.length - 1]);
+        if (list.length) return tag(ipKey(list[list.length - 1]));
       }
     }
-    return ipKey(req.socket.remoteAddress);
+    return tag(ipKey(req.socket.remoteAddress));
   }
 
   function json(res, status, obj, headers = {}) {
@@ -507,9 +610,8 @@ export function start(options = {}) {
   function erase(id) {
     const c = findChain(id);
     if (!c) return;
-    chains.delete(id);
-    remember(id);
     while (c.queue.length) dropItem(c, 0, null);
+    dropChain(c);
     for (const ws of c.sockets) {
       const s = ws.clipway;
       s.closing = true;
@@ -614,7 +716,11 @@ export function start(options = {}) {
       stats.refusedRate += 1;
       return refuseUpgrade(socket, 429, "too many devices connected to this chain");
     }
-    if (!existing && chains.size >= L.chains) {
+    if (!existing && (owners.get(ip)?.chains ?? 0) >= L.chainsPerIp) {
+      stats.refusedRate += 1;
+      return refuseUpgrade(socket, 429, "too many chains from this address");
+    }
+    if (!existing && chains.size >= L.chains && !evictIdleChain()) {
       stats.refusedBusy += 1;
       return refuseUpgrade(socket, 503, "relay busy, try again later");
     }
@@ -628,7 +734,7 @@ export function start(options = {}) {
     });
     wss.handleUpgrade(req, socket, head, (ws) => {
       stats.opened += 1;
-      welcome(ws, who.id);
+      welcome(ws, who.id, ip);
     });
   });
 
@@ -638,6 +744,11 @@ export function start(options = {}) {
     s.uploads.delete(up.ref);
     pending -= up.bytes;
     s.pendingRaw -= up.raw;
+    const w = owners.get(s.ip);
+    if (w) {
+      w.bytes -= up.bytes;
+      releaseOwner(s.ip);
+    }
   }
 
   function dropUploads(s) {
@@ -670,8 +781,8 @@ export function start(options = {}) {
     }
   }
 
-  function welcome(ws, id) {
-    const c = chain(id);
+  function welcome(ws, id, ip) {
+    const c = chain(id, ip);
     const now = Date.now();
     const number = nextNumber++;
     c.sockets.add(ws);
@@ -679,6 +790,7 @@ export function start(options = {}) {
     ws.clipway = {
       number,
       id,
+      ip,
       chain: c,
       synced: false,
       closing: false,
@@ -786,7 +898,9 @@ export function start(options = {}) {
     if (s.pendingRaw + raw > L.uploadBytes) return refuse(ws, ref, "quota", "too much in progress on this connection");
     if ((up?.bytes ?? 0) + size > L.bytes) return refuse(ws, ref, "too_big", "item larger than the queue of a chain");
     if (r.bytes + size > L.bytesPerHour) return refuse(ws, ref, "rate_limited", "too much data this hour, try again later");
-    if (stored + pending + size > o.maxTotalBytes) return refuse(ws, ref, "busy", "relay full, try again later");
+    // A full relay evicts its oldest items instead of refusing: nobody can hold it for 24 hours.
+    const full = makeRoom(s.ip, size);
+    if (full) return refuse(ws, ref, full[0], full[1]);
 
     if (!up) {
       up = { ref, parts, blobs: [], bytes: 0, raw: 0, timer: null };
@@ -805,6 +919,7 @@ export function start(options = {}) {
     up.raw += raw;
     s.pendingRaw += raw;
     pending += size;
+    owner(s.ip).bytes += size;
     r.bytes += size;
     stats.bytesIn += size;
     if (up.blobs.length === up.parts) complete(ws, up);
@@ -818,10 +933,14 @@ export function start(options = {}) {
     purgeExpired(c, now);
     // A clipboard is "latest wins": the oldest items make room for the new one.
     while (c.queue.length && (c.queue.length + 1 > L.items || c.bytes + up.bytes > L.bytes)) dropItem(c, 0, "evicted");
-    const item = { seq: ++c.seq, blobs: up.blobs, bytes: up.bytes, ts: now, expires: now + L.ttl, from: s.number };
+    const item = { seq: ++c.seq, blobs: up.blobs, bytes: up.bytes, ts: now, expires: now + L.ttl, from: s.number, chain: c, owner: s.ip };
     c.queue.push(item);
     c.bytes += item.bytes;
     stored += item.bytes;
+    allItems.add(item);
+    const w = owner(s.ip);
+    w.bytes += item.bytes;
+    w.items.add(item);
     stats.itemsIn += 1;
     send(ws, { kind: "stored", ref: up.ref, seq: item.seq });
     for (const other of c.sockets) if (other !== ws && other.clipway.synced && !other.clipway.closing) deliver(other, item);

@@ -112,7 +112,7 @@ CLIPWAY_RELAY=https://clip.example.org node tools/client.mjs new     # then list
 | `HOST` | all interfaces | `127.0.0.1` to listen on the loopback only |
 | `CLIPWAY_TRUST_PROXY` | 0 | 1: per-IP limits use the last `X-Forwarded-For` entry |
 | `CLIPWAY_TTL_H` | 24 | how long an item waits for an offline device, 24 at most |
-| `CLIPWAY_MAX_TOTAL_MB` | 256 | memory for all queues and uploads in progress; beyond, uploads get `busy` |
+| `CLIPWAY_MAX_TOTAL_MB` | 256 | memory for all queues and uploads in progress; beyond, the oldest items of the relay are evicted, and uploads get `busy` only when uploads in progress fill it |
 | `CLIPWAY_PING_S` | 240 | protocol ping interval |
 | `CLIPWAY_DEAD_S` | 600 | silence before a connection is closed |
 
@@ -126,11 +126,13 @@ CLIPWAY_RELAY=https://clip.example.org node tools/client.mjs new     # then list
 | Uploads per connection | 4 at once, 1 MiB of ciphertext in progress | `quota` |
 | Upload not completed | 2 minutes | `incomplete` |
 | Uploads per chain | 60 items per minute, 60 MiB per hour | `rate_limited` |
-| Relay memory | `CLIPWAY_MAX_TOTAL_MB` | `busy` |
+| Relay memory | `CLIPWAY_MAX_TOTAL_MB` | oldest items of the relay evicted first, then `busy` |
+| Bytes per IP (IPv6 /64) | 36 MiB queued and in progress | its own oldest items evicted first, then `quota` |
 | Connections per chain | 8 | HTTP 429 |
 | Requests per IP (IPv6 /64) | 60 per minute: upgrades, `DELETE /chain`, other HTTP | HTTP 429 |
 | Open WebSockets | 20 per IP, 10 000 in total | HTTP 429, 503 |
-| Chains held at once | 20 000 | HTTP 503 for a new chain |
+| Chains per IP (IPv6 /64) | 64 created and held at once | HTTP 429 for a new chain |
+| Chains held at once | 20 000 | the oldest chain with no device connected makes room; HTTP 503 if all have one |
 | Malformed frames | 10 per connection | close 4002 |
 | First frame | `sync` within 10 s | close 4002, 4003 |
 
@@ -140,7 +142,7 @@ CLIPWAY_RELAY=https://clip.example.org node tools/client.mjs new     # then list
 - **Carries, encrypted**: texts, and images or files of 6 MB at most in chunks. It sees the number of parts of an item, so roughly the size of an image or a file, never its content, name or type. Larger ones go directly between the devices.
 - **Keeps**: complete items, encrypted, in memory, until another device acknowledges them, 24 hours pass, or newer items push them out. An erase (`DELETE /chain`) drops them at once and closes the chain's connections with 4001.
 - **Never sees**: the key, the content, file names in offers, local addresses in offers, device names or device ids: all of that is inside AES-256-GCM envelopes.
-- **Logs**: a counter line every hour (connections, items, bytes, refusals) and errors, with at most the first 6 characters of a chain id. Never an IP address, a proof, a nonce, the size of a given item or any content. Addresses live in memory only, for the per-IP counters.
+- **Logs**: a counter line every hour (connections, items, bytes, refusals) and errors, with at most the first 6 characters of a chain id. Never an IP address, a proof, a nonce, the size of a given item or any content. Addresses live in memory only, for the per-IP counters and quotas, as a keyed hash whose key is drawn at each start and never written.
 
 Implementation notes:
 

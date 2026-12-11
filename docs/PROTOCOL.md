@@ -193,7 +193,8 @@ Each device stores `(epoch, after)`. It moves `after` up to a seq once that item
 - The relay keeps each complete item (all its parts) **in memory only**, per chain, until the first of: an `ack` from any connection other than the one that uploaded it; **24 h** after it was stored (`CLIPWAY_TTL_H`, 24 at most); eviction by the quotas below. It never writes items to disk.
 - **Sizes.** An item in more than 97 parts, or with an envelope whose `enc` is longer than 117 440 characters, is refused with `too_big` ("this relay carries texts of 64 KB and images or files of 6 MB at most: larger ones go directly between your devices"). An item larger than the queue of a chain (9 MiB) is refused too.
 - Quotas per chain: **50 items** and **9 MiB** (sum of the `enc` string lengths). A new item that would exceed them evicts the oldest items first (a clipboard is "latest wins").
-- Global: total stored bytes at most `CLIPWAY_MAX_TOTAL_MB` (256 by default); beyond, new uploads get `busy` until items expire.
+- Quota per IP address (an IPv6 address counts as its /64): **36 MiB** of items it uploaded that are still queued, plus its uploads in progress. A new upload beyond it evicts that address's own oldest items first, in any chain; if its uploads in progress alone fill it, `quota`.
+- Global: total stored bytes at most `CLIPWAY_MAX_TOTAL_MB` (256 by default). Since 0.4.2, a new upload beyond it evicts the oldest items of the relay instead of being refused, so that nobody can fill the relay for 24 hours; only when uploads in progress hold all of it does it get `busy`.
 - Deletion on the first foreign ack means v1 is built for one Mac and one phone. With more than two devices, a device that is offline when another device acknowledges an item misses it (documented limit; per-device delivery is a candidate for v2).
 
 ### 4.5 Presence and heartbeat
@@ -228,12 +229,14 @@ No CORS (only the native apps talk to the relay), security headers on every answ
 | Uploads per chain | 60 items per minute, 60 MiB per hour (`rate_limited`) |
 | Requests per IP | 60 per minute (WebSocket upgrades, `DELETE /chain`, other HTTP; 429) |
 | Open WebSockets | 20 per IP, 10 000 in total (429, 503) |
-| Chains held at once | 20 000 (503 for a new chain), so that random proofs cannot fill the memory |
+| Chains held at once | 20 000, so that random proofs cannot fill the memory. When it is reached, a new chain takes the place of the chain with no device connected that the relay has held longest (its items are dropped); 503 only if every chain has a device connected |
+| Chains per IP | 64 created and held at once (429 for a new chain) |
+| Bytes per IP | 36 MiB queued and in progress; its own oldest items are evicted first, then `quota` |
 | Uploads in progress | 4 per connection, 9 MiB of decoded ciphertext (`quota`), 2 minutes each (`incomplete`) |
 
-Per-IP limits reduce an IPv6 address to its /64 and an IPv4-mapped address to IPv4. Behind a trusted proxy (`CLIPWAY_TRUST_PROXY=1`) the address is the last `X-Forwarded-For` entry. Addresses live in memory only, for the counters.
+Per-IP limits reduce an IPv6 address to its /64 and an IPv4-mapped address to IPv4. Behind a trusted proxy (`CLIPWAY_TRUST_PROXY=1`) the address is the last `X-Forwarded-For` entry. Addresses live in memory only, for the counters and quotas, as a keyed hash whose key is drawn at each start and never written.
 
-`error` codes: `bad_request` (malformed frame, unknown kind, second `sync`, parts out of order), `too_big` (more than 97 parts, an envelope larger than a 64 KiB text, an item larger than the chain quota), `rate_limited` (60 items per minute or 60 MiB per hour on the chain), `quota` (more than 4 uploads or 9 MiB in progress on the connection), `busy` (`CLIPWAY_MAX_TOTAL_MB` reached), `incomplete` (upload not finished within 2 minutes). Clients retry `rate_limited`, `quota` and `busy` later, and mark the item "Not sent" on `too_big` and `bad_request`. Close codes: 4001 chain erased, 4002 protocol violation (first frame not `sync`, binary frame, repeated malformed frames), 4003 no `sync` in time.
+`error` codes: `bad_request` (malformed frame, unknown kind, second `sync`, parts out of order), `too_big` (more than 97 parts, an envelope larger than a 64 KiB text, an item larger than the chain quota), `rate_limited` (60 items per minute or 60 MiB per hour on the chain), `quota` (more than 4 uploads or 9 MiB in progress on the connection, or 36 MiB in progress from the IP address), `busy` (`CLIPWAY_MAX_TOTAL_MB` held by uploads in progress), `incomplete` (upload not finished within 2 minutes). Clients retry `rate_limited`, `quota` and `busy` later, and mark the item "Not sent" on `too_big` and `bad_request`. Close codes: 4001 chain erased, 4002 protocol violation (first frame not `sync`, binary frame, repeated malformed frames), 4003 no `sync` in time.
 
 ### 4.8 Logs, environment and hosting
 
