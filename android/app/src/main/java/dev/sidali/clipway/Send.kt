@@ -15,6 +15,10 @@ import android.service.quicksettings.TileService
 import android.util.Log
 import android.view.HapticFeedbackConstants
 import android.widget.Toast
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.setContent
+import androidx.compose.ui.res.pluralStringResource
+import androidx.compose.ui.res.stringResource
 import java.io.ByteArrayOutputStream
 import java.util.concurrent.Executors
 
@@ -257,14 +261,22 @@ object Sender {
     fun isSensitive(desc: ClipDescription?): Boolean =
         desc?.extras?.getBoolean(Protocol.EXTRA_IS_SENSITIVE, false) == true
 
-    /** Shared content: text, or images and files read with the grant the share gave us. */
+    /**
+     * Shared content: text, or images and files read with the grant the share gave us. Only
+     * content:// addresses of another app: a file:// address, or one of Clipway's own providers,
+     * would let another app make Clipway read and send its own files.
+     */
     fun fromShare(c: Context, intent: Intent): Read {
         val uris = when (intent.action) {
             Intent.ACTION_SEND -> listOfNotNull(intent.parcelable<Uri>(Intent.EXTRA_STREAM))
             Intent.ACTION_SEND_MULTIPLE -> intent.parcelables<Uri>(Intent.EXTRA_STREAM)
             else -> emptyList()
         }
-        if (uris.isNotEmpty()) return fromUris(c, uris, intent.type)
+        if (uris.isNotEmpty()) {
+            val allowed = uris.filter { ShareGate.uriAllowed(it.scheme, it.authority) { a -> ShareGate.isOwnAuthority(c, a) } }
+            if (allowed.isEmpty()) return Read(emptyList(), Protocol.Refusal.Empty)
+            return fromUris(c, allowed, intent.type)
+        }
         val text = intent.getCharSequenceExtra(Intent.EXTRA_TEXT)?.toString().orEmpty()
         if (text.isEmpty()) return Read(emptyList(), Protocol.Refusal.Empty)
         return Read(listOf(Outgoing("text", text.toByteArray(Charsets.UTF_8))))
@@ -411,34 +423,129 @@ class SendActivity : Activity() {
     }
 }
 
-/** "Send to Mac" in the text selection menu: sends the selection, never changes it, copies nothing. */
-class ProcessTextActivity : Activity() {
+/**
+ * Who may make Clipway send something without asking. ShareActivity and ProcessTextActivity are
+ * exported, as share targets and text selection actions must be: any app in the foreground can
+ * start them. Android does not say for sure who started an activity, so:
+ * - Files: only content:// addresses of another app, never file:// nor Clipway's own providers.
+ * - The system share sheet sends at once, one tap as always. It starts the chosen app with
+ *   FLAG_ACTIVITY_FORWARD_RESULT and FLAG_ACTIVITY_PREVIOUS_IS_TOP; an app that starts Clipway
+ *   directly does not, unless it copies them on purpose.
+ * - Anything else, the text selection menu included, first shows what would be sent, with Send and
+ *   Cancel. No app can send to the Mac without a tap of the person.
+ */
+object ShareGate {
+    private const val SHEET_FLAGS = Intent.FLAG_ACTIVITY_FORWARD_RESULT or Intent.FLAG_ACTIVITY_PREVIOUS_IS_TOP
+
+    /** Started by the system share sheet (see above). */
+    fun fromShareSheet(flags: Int): Boolean = flags and SHEET_FLAGS == SHEET_FLAGS
+
+    /** A shared address Clipway may read: content:// only, and not one of Clipway's own providers. */
+    fun uriAllowed(scheme: String?, authority: String?, isOwn: (String) -> Boolean): Boolean {
+        if (!scheme.equals("content", ignoreCase = true)) return false
+        val a = authority?.trim().orEmpty()
+        if (a.isEmpty()) return false
+        // A provider can declare several authorities, separated by ';'; an address names one.
+        return a.split(';').none { part -> part.isBlank() || isOwn(part.trim()) }
+    }
+
+    /** Clipway's package, or a provider declared by Clipway (whatever its name). */
+    fun isOwnAuthority(c: Context, authority: String): Boolean {
+        val pkg = c.packageName
+        val host = authority.substringAfterLast('@').lowercase()
+        if (host == pkg || host.startsWith("$pkg.")) return true
+        return try {
+            @Suppress("DEPRECATION")
+            c.packageManager.resolveContentProvider(host, 0)?.packageName == pkg
+        } catch (_: Exception) {
+            true
+        }
+    }
+}
+
+/**
+ * The common end of ShareActivity and ProcessTextActivity: sends at once when the system share
+ * sheet started it, otherwise shows what would be sent and waits for Send.
+ */
+abstract class GatedSendActivity : ComponentActivity() {
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        noAnimation(true)
+    }
+
+    protected fun deliver(read: Sender.Read, ask: Boolean) {
+        if (isFinishing || isDestroyed) return
+        if (!ask || read.items.isEmpty()) {
+            val (message, ok) = Sender.sendAll(this, read, clipboard = false)
+            return finishWith(message, ok)
+        }
+        val mac = Status.peer.value ?: getString(R.string.your_mac)
+        val first = read.items.first()
+        setContent {
+            ClipwayTheme {
+                val body = when {
+                    read.items.size > 1 -> pluralStringResource(R.plurals.confirm_send_items, read.items.size, read.items.size)
+                    first.type == "text" -> String(first.content, Charsets.UTF_8).let { t ->
+                        if (t.length > PREVIEW_MAX) t.take(PREVIEW_MAX).trimEnd() + "\u2026" else t
+                    }
+                    else -> first.name ?: stringResource(R.string.an_image_lower)
+                }
+                CardDialog(stringResource(R.string.confirm_send_title, mac), body, onDismiss = { cancel() }) {
+                    DialogButtons(
+                        cancel = stringResource(R.string.cancel),
+                        action = stringResource(R.string.confirm_send_action),
+                        onCancel = { cancel() },
+                        onAction = {
+                            val (message, ok) = Sender.sendAll(this@GatedSendActivity, read, clipboard = false)
+                            finishWith(message, ok)
+                        },
+                    )
+                }
+            }
+        }
+    }
+
+    private fun cancel() {
+        finish()
+        noAnimation(false)
+    }
+
+    private companion object {
+        const val PREVIEW_MAX = 280
+    }
+}
+
+/**
+ * "Send to Mac" in the text selection menu: sends the selection, never changes it, copies nothing.
+ * Any app can start it, so it always shows the text first and sends on Send.
+ */
+class ProcessTextActivity : GatedSendActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         val text = intent.getCharSequenceExtra(Intent.EXTRA_PROCESS_TEXT)?.toString().orEmpty()
         val read = if (text.isEmpty()) Sender.Read(emptyList(), Protocol.Refusal.Empty)
         else Sender.Read(listOf(Sender.Outgoing("text", text.toByteArray(Charsets.UTF_8))))
-        val (message, ok) = Sender.sendAll(this, read, clipboard = false)
-        finishWith(message, ok)
+        deliver(read, ask = true)
     }
 }
 
-/** Share target for text, images and files. Reads with the share's grant, then closes. */
-class ShareActivity : Activity() {
+/**
+ * Share target for text, images and files. Reads with the share's grant, then sends at once from
+ * the system share sheet, or after Send when another app started it directly.
+ */
+class ShareActivity : GatedSendActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         val app = applicationContext
         val shared = intent
+        val ask = !ShareGate.fromShareSheet(shared.flags)
         Thread {
             val read = try {
                 Sender.fromShare(app, shared)
             } catch (e: Exception) {
                 Sender.Read(emptyList(), Protocol.Refusal.Empty)
             }
-            runOnUiThread {
-                val (message, ok) = Sender.sendAll(this, read, clipboard = false)
-                finishWith(message, ok)
-            }
+            runOnUiThread { deliver(read, ask) }
         }.start()
     }
 }
