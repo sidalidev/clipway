@@ -1,5 +1,6 @@
 import CryptoKit
 import Foundation
+import Security
 
 /// Automatic updates of the Mac app (docs/UPDATES.md): reading `update.json`, and the checks made
 /// on the downloaded zip before anything is unpacked. Used by the app and again, independently, by
@@ -27,16 +28,24 @@ public enum Update {
         public let sha256: String
         public let size: Int
         public let ed25519: String
+        /// Code directory hashes of the app inside the zip, one per architecture (40 lowercase hex),
+        /// and the Ed25519 signature of `Update.releaseMessage` that binds them to this zip. Since
+        /// 0.4.2: the installer accepts only an unpacked app whose code is exactly the one announced.
+        public let cdhashes: [String]
+        public let releaseEd25519: String
         public let minimumSystemVersion: String
         public let notes: String
 
-        public init(version: String, build: Int, url: URL, sha256: String, size: Int, ed25519: String, minimumSystemVersion: String, notes: String) {
+        public init(version: String, build: Int, url: URL, sha256: String, size: Int, ed25519: String,
+                    cdhashes: [String], releaseEd25519: String, minimumSystemVersion: String, notes: String) {
             self.version = version
             self.build = build
             self.url = url
             self.sha256 = sha256
             self.size = size
             self.ed25519 = ed25519
+            self.cdhashes = cdhashes
+            self.releaseEd25519 = releaseEd25519
             self.minimumSystemVersion = minimumSystemVersion
             self.notes = notes
         }
@@ -94,12 +103,14 @@ public enum Update {
               let urlText = mac["url"] as? String, let url = URL(string: urlText),
               let sha = (mac["sha256"] as? String)?.lowercased(), isHex64(sha),
               let size = mac["size"] as? Int, size > 0, size <= zipMax,
-              let signature = mac["ed25519"] as? String, let raw = Data(base64Encoded: signature), raw.count == 64
+              let signature = mac["ed25519"] as? String, let raw = Data(base64Encoded: signature), raw.count == 64,
+              let cdhashes = mac["cdhashes"] as? [String], (1...cdhashesMax).contains(cdhashes.count), cdhashes.allSatisfy(isHex40),
+              let releaseSignature = mac["releaseEd25519"] as? String, Data(base64Encoded: releaseSignature)?.count == 64
         else { return nil }
         let minimum = (mac["minimumSystemVersion"] as? String) ?? "14.0"
         let notes = String(((root["notes"] as? String) ?? "").prefix(2000))
         let release = Release(version: version, build: build, url: url, sha256: sha, size: size, ed25519: signature,
-                              minimumSystemVersion: minimum, notes: notes)
+                              cdhashes: cdhashes, releaseEd25519: releaseSignature, minimumSystemVersion: minimum, notes: notes)
         guard urlAllowed(url, fileName: release.fileName, origin: origin) else { return nil }
         guard build > installedBuild else { return nil }
         guard compare(systemVersion, minimum) >= 0 else { return nil }
@@ -120,6 +131,20 @@ public enum Update {
 
     static func isHex64(_ s: String) -> Bool {
         s.utf8.count == 64 && s.utf8.allSatisfy { (48...57).contains($0) || (97...102).contains($0) }
+    }
+
+    static func isHex40(_ s: String) -> Bool {
+        s.utf8.count == 40 && s.utf8.allSatisfy { (48...57).contains($0) || (97...102).contains($0) }
+    }
+
+    /// One code directory hash per architecture of the app (arm64, x86_64), a few at most.
+    static let cdhashesMax = 4
+
+    /// What `releaseEd25519` signs: the zip and the code it must unpack to, as tools/update-manifest.mjs
+    /// writes it. Lines joined by "\n", hashes sorted and joined by ",".
+    public static func releaseMessage(version: String, build: Int, sha256: String, size: Int, cdhashes: [String]) -> Data {
+        Data(["clipway-mac-release-v1", version, String(build), sha256, String(size), cdhashes.sorted().joined(separator: ",")]
+            .joined(separator: "\n").utf8)
     }
 
     // MARK: Checks on the downloaded zip
@@ -145,7 +170,35 @@ public enum Update {
               zip(digest, expected).reduce(UInt8(0), { $0 | ($1.0 ^ $1.1) }) == 0
         else { return .checksum }
         guard signatureValid(data, signature: release.ed25519, publicKey: publicKey) else { return .signature }
+        let message = releaseMessage(version: release.version, build: release.build, sha256: release.sha256, size: release.size,
+                                     cdhashes: release.cdhashes)
+        guard release.cdhashes.allSatisfy(isHex40),
+              signatureValid(message, signature: release.releaseEd25519, publicKey: publicKey)
+        else { return .signature }
         return nil
+    }
+
+    /// The code requirement of the unpacked app: the installed bundle id, and one of the announced
+    /// code directory hashes. nil if an input is malformed.
+    public static func codeRequirement(identifier: String, cdhashes: [String]) -> String? {
+        guard !cdhashes.isEmpty, cdhashes.count <= cdhashesMax, cdhashes.allSatisfy(isHex40),
+              !identifier.isEmpty, identifier.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "." || $0 == "-") })
+        else { return nil }
+        return "identifier \"\(identifier)\" and (" + cdhashes.map { "cdhash H\"\($0)\"" }.joined(separator: " or ") + ")"
+    }
+
+    /// The app at `url` has a valid code signature (strict, every architecture, nested code such as
+    /// the installer service included) and satisfies `codeRequirement`: its code is exactly the one
+    /// the signed release announced, whatever an ad hoc signature would otherwise accept.
+    public static func codeMatches(_ url: URL, identifier: String, cdhashes: [String]) -> Bool {
+        guard let text = codeRequirement(identifier: identifier, cdhashes: cdhashes) else { return false }
+        var code: SecStaticCode?
+        var requirement: SecRequirement?
+        guard SecStaticCodeCreateWithPath(url as CFURL, [], &code) == errSecSuccess, let code,
+              SecRequirementCreateWithString(text as CFString, [], &requirement) == errSecSuccess, let requirement
+        else { return false }
+        let flags = SecCSFlags(rawValue: kSecCSStrictValidate | kSecCSCheckAllArchitectures | kSecCSCheckNestedCode)
+        return SecStaticCodeCheckValidityWithErrors(code, flags, requirement, nil) == errSecSuccess
     }
 
     /// What the unpacked app must be: the same bundle id as the installed one, the announced

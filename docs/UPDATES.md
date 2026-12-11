@@ -22,6 +22,8 @@ The same files are attached to the GitHub release `v<x.y.z>`, with their `.sha25
                "sha256": "<SHA-256 of the APK>", "size": 4321000, "certSha256": "<SHA-256 of the signing certificate>" },
   "mac": { "version": "0.4.1", "build": 7, "url": "https://clip.sidali.dev/download/clipway-mac-0.4.1.zip",
            "sha256": "<SHA-256 of the zip>", "size": 4100000, "ed25519": "<Ed25519 signature of the zip, base64>",
+           "cdhashes": ["<code directory hash of the app, one per architecture, 40 hex>"],
+           "releaseEd25519": "<Ed25519 signature of the release message, base64>",
            "minimumSystemVersion": "14.0" },
   "notes": "<the CHANGELOG.md section of the version>",
   "published": "2026-11-14T18:00:00.000Z"
@@ -29,6 +31,8 @@ The same files are attached to the GitHub release `v<x.y.z>`, with their `.sha25
 ```
 
 Written by `tools/update-manifest.mjs`, called by `tools/release.sh`.
+
+Since 0.4.2 the Mac entry also carries `cdhashes`, the code directory hashes of the app inside the zip (one per architecture, as `codesign -dvvv --arch <arch>` prints them), and `releaseEd25519`, the Ed25519 signature, by the same update key, of the release message: the UTF-8 lines `clipway-mac-release-v1`, version, build, SHA-256 of the zip, size of the zip, and the sorted hashes joined by commas, joined by `\n` (`Update.releaseMessage`, `releaseMessage` in the tool). 0.4.1 ignores both fields and keeps checking `ed25519`, so it updates to 0.4.2 as before; 0.4.2 and later need them.
 
 ## When the apps check
 
@@ -57,7 +61,7 @@ The Mac app is signed ad hoc (no Apple Developer ID) and sandboxed. A sandboxed 
 
 1. `url` must be exactly `https://clip.sidali.dev/download/clipway-mac-<version>.zip` (`Update.parse`, ClipwayCore).
 2. After Install, the app downloads the zip into its container and checks the size, the SHA-256 and the **Ed25519 signature of the whole zip** against the public key compiled in the app (`Update.publicKey`). The private key is `~/.clipway/update-ed25519.pem` on the publisher's computer, mode 600, never in the repository or on the server.
-3. The app hands the zip to **ClipwayUpdater.xpc**, an XPC service embedded in Clipway.app, reachable only by it, outside the sandbox and without any entitlement. It trusts nothing the app says: it reads the zip itself and checks size, SHA-256 and signature again, unpacks it with `ditto` (without quarantine) into a hidden folder next to Clipway.app, checks that the folder holds only `Clipway.app`, that its bundle id is the installed one's, that its version and build are the announced ones and its build is higher (no downgrade), and that its code signature is valid (`codesign --verify --deep --strict`). Then it swaps the two apps in **one atomic rename** (`renamex_np`, `RENAME_SWAP`) and deletes the old one. Any failure leaves the installed app untouched.
+3. The app hands the zip to **ClipwayUpdater.xpc**, an XPC service embedded in Clipway.app, reachable only by it, outside the sandbox and without any entitlement. It trusts nothing the app says, and never reads twice a file the app can write: it reads the zip once (no link followed, a regular file of the announced size, not memory-mapped), checks those bytes again (size, SHA-256, the signature of the zip and of the release), writes those same bytes into a folder of its own (mode 700, in its temporary folder, out of the app's reach), and unpacks that copy with `ditto` (without quarantine) into a hidden folder next to Clipway.app (mode 700). It then checks that the folder holds only `Clipway.app`, that its bundle id is the installed one's, that its version and build are the announced ones and its build is higher (no downgrade), and that its code signature is valid and is exactly the announced one: strict validation of every architecture and of the nested code, against the requirement `identifier "<installed bundle id>" and (cdhash H"<hash>" or ...)` built from the signed `cdhashes` (Security framework, `SecStaticCodeCheckValidityWithErrors`). An ad hoc signature proves nothing by itself; the pinned hashes do. Then it swaps the two apps in **one atomic rename** (`renamex_np`, `RENAME_SWAP`) and deletes the old one. Any failure leaves the installed app untouched.
 4. The app opens the new version and quits.
 
 If Clipway.app sits in a folder the person cannot write to, the update says so: move Clipway to Applications, or download the zip by hand.
@@ -86,4 +90,4 @@ CLIPWAY_VPS=user@host CLIPWAY_RELEASES_DIR=/path/to/releases tools/publish.sh <v
 - Relay: `relay/test/update.test.js` (routes, strict names, links, folders, broken manifests), `relay/test/update-manifest.test.js` (the Ed25519 signature with RFC 8032 test 1, the command line).
 - Mac: `UpdateTests` (manifest, host, versions, size, checksum, signature, the RFC 8032 vector signed by Node and checked by CryptoKit, the unpacked app), `KeySealTests`.
 - Android: `UpdateCheckTest` (manifest, host, checksum, certificates, the pinned certificate equal to SECURITY.md's).
-- End to end on the Mac: a Debug build 0.4.1 (7) updated to 0.4.2 (8) through a local relay; a zip signed by another key refused by the app and, with the app's check skipped, by the installer service.
+- End to end on the Mac: a Debug build 0.4.1 (7) updated to 0.4.2 (8) through a local relay; a zip signed by another key refused by the app and, with the app's check skipped, by the installer service. For 0.4.2, again with the new installer: a release whose signed `cdhashes` do not match the app in the zip is refused ("The new app's code signature is not valid.") and the installed app is untouched; with the right hash it installs and opens.

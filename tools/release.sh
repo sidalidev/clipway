@@ -9,7 +9,8 @@
 #    certificate of SECURITY.md, package and version checked with aapt2, repository checks.
 # 3. Mac: Release build signed ad hoc, zipped with ditto.
 # 4. update.json: SHA-256 and size of both, the APK's certificate, the Ed25519 signature of the zip
-#    (key ~/.clipway/update-ed25519.pem, never in the repository), checked against the public key
+#    and of the release (the zip and the code directory hashes of the Mac app, per architecture;
+#    key ~/.clipway/update-ed25519.pem, never in the repository), checked against the public key
 #    the Mac app carries (Update.publicKey).
 #
 # Everything lands in build/release/<version>/: clipway-<v>.apk, clipway-mac-<v>.zip, their .sha256
@@ -91,12 +92,19 @@ codesign --verify --deep --strict "$APP" || fail "invalid code signature"
 ZIP="$OUT/clipway-mac-$VERSION.zip"
 (cd "$(dirname "$APP")" && ditto -c -k --keepParent Clipway.app "$ZIP")
 CDHASH="$(codesign -dvvv "$APP" 2>&1 | sed -n 's/^CDHash=//p')"
+# One code directory hash per architecture: the installer of 0.4.2 and later accepts only these.
+CDHASHES=""
+for arch in $(lipo -archs "$APP/Contents/MacOS/Clipway"); do
+  h="$(codesign -dvvv --arch "$arch" "$APP" 2>&1 | sed -n 's/^CDHash=//p')"
+  [[ "$h" =~ ^[0-9a-f]{40}$ ]] || fail "no code directory hash for $arch"
+  CDHASHES="${CDHASHES:+$CDHASHES,}$h"
+done
 
 step "update.json (zip signed with the update key)"
 PUBLIC="$(sed -nE 's/.*public static let publicKey = "([^"]+)".*/\1/p' "$ROOT/mac/ClipwayCore/Sources/ClipwayCore/Update.swift")"
 node "$ROOT/tools/update-manifest.mjs" --version "$VERSION" --base "$BASE_URL" --out "$OUT" --notes "$OUT/notes.md" \
   --apk "$APK" --version-code "$CODE" --cert-sha256 "$CERT" \
-  --zip "$ZIP" --mac-build "$CODE" --min-macos 14.0 --key "$UPDATE_KEY" --public-key "$PUBLIC"
+  --zip "$ZIP" --mac-build "$CODE" --min-macos 14.0 --cdhashes "$CDHASHES" --key "$UPDATE_KEY" --public-key "$PUBLIC"
 (cd "$OUT" && shasum -a 256 "clipway-$VERSION.apk" > "clipway-$VERSION.apk.sha256" \
   && shasum -a 256 "clipway-mac-$VERSION.zip" > "clipway-mac-$VERSION.zip.sha256")
 rm -f "$OUT"/*-tests.log
@@ -105,5 +113,5 @@ echo
 echo "Ready in $OUT:"
 ls -1 "$OUT" | sed 's/^/    /'
 echo "    APK certificate  $CERT"
-echo "    Mac cdhash       $CDHASH"
+echo "    Mac cdhash       $CDHASH (all architectures: $CDHASHES)"
 echo "Next: tools/publish.sh $VERSION   (relay files and GitHub release)"

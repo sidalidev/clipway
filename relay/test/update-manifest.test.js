@@ -8,7 +8,7 @@ import { mkdtempSync, writeFileSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { publicKeyBase64, signFile, verifyFile, sha256File } from "../../tools/update-manifest.mjs";
+import { publicKeyBase64, signFile, verifyFile, verifyBytes, sha256File, releaseMessage } from "../../tools/update-manifest.mjs";
 
 const TOOL = path.join(path.dirname(fileURLToPath(import.meta.url)), "../../tools/update-manifest.mjs");
 
@@ -52,6 +52,12 @@ test("RFC 8032 test 1: the public key and the signature of the empty message", (
   );
 });
 
+test("release message: the bytes Update.releaseMessage of the Mac signs too", () => {
+  const zeros = (n) => "0".repeat(n);
+  const m = releaseMessage({ version: "0.4.2", build: 8, sha256: zeros(64), size: 5000, cdhashes: ["bb" + zeros(38), "aa" + zeros(38)] });
+  assert.equal(m.toString("utf8"), `clipway-mac-release-v1\n0.4.2\n8\n${zeros(64)}\n5000\naa${zeros(38)},bb${zeros(38)}`);
+});
+
 test("command line: writes update.json, refuses another key", (t) => {
   const dir = folder(t);
   const apk = path.join(dir, "clipway-0.4.1.apk");
@@ -63,11 +69,13 @@ test("command line: writes update.json, refuses another key", (t) => {
   writeFileSync(notes, "**New**\n\n- Automatic updates.\n");
   const pem = keyPem();
   writeFileSync(key, pem);
-  const run = ({ version = "0.4.1", out = "out", pub = publicKeyBase64(pem) } = {}) =>
+  const arm = "fd16e039dcea8eb47176ec66a47a18f8aa7e2389";
+  const intel = "7f70f806ac55a1b5af69cfc1bd2676051b774b2d";
+  const run = ({ version = "0.4.1", out = "out", pub = publicKeyBase64(pem), cdhashes = `${arm},${intel}` } = {}) =>
     execFileSync(process.execPath, [
       TOOL, "--version", version, "--out", path.join(dir, out), "--notes", notes,
       "--apk", apk, "--version-code", "7", "--cert-sha256", "0B:48:" + "ab".repeat(30),
-      "--zip", zip, "--mac-build", "7", "--key", key, "--public-key", pub,
+      "--zip", zip, "--mac-build", "7", "--cdhashes", cdhashes, "--key", key, "--public-key", pub,
     ], { stdio: "pipe" });
   run();
   const m = JSON.parse(readFileSync(path.join(dir, "out/update.json"), "utf8"));
@@ -82,6 +90,17 @@ test("command line: writes update.json, refuses another key", (t) => {
   assert.equal(m.notes, "**New**\n\n- Automatic updates.");
   assert.equal(m.mac.minimumSystemVersion, "14.0");
   assert.equal(m.mac.url, "https://clip.sidali.dev/download/clipway-mac-0.4.1.zip");
+  // The release signature binds the zip to the code of the app inside, as the Mac installer checks.
+  assert.deepEqual(m.mac.cdhashes, [intel, arm]);
+  const message = releaseMessage({ version: "0.4.1", build: 7, sha256: m.mac.sha256, size: m.mac.size, cdhashes: [arm, intel] });
+  assert.equal(verifyBytes(message, m.mac.releaseEd25519, publicKeyBase64(pem)), true);
+  assert.equal(verifyBytes(releaseMessage({ version: "0.4.1", build: 7, sha256: m.mac.sha256, size: m.mac.size, cdhashes: [arm] }),
+    m.mac.releaseEd25519, publicKeyBase64(pem)), false);
+  // Malformed or missing hashes: nothing is written.
+  for (const cdhashes of ["", "zz", `${arm},${arm}`, "ab".repeat(32)]) {
+    assert.throws(() => run({ out: "bad", cdhashes }));
+  }
+  assert.throws(() => readFileSync(path.join(dir, "bad/update.json")));
 
   // Signed with a key the Mac app does not know: nothing is written.
   assert.throws(() => run({ out: "other", pub: publicKeyBase64(keyPem()) }));

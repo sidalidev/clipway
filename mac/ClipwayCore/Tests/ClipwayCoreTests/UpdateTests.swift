@@ -8,13 +8,22 @@ final class UpdateTests: XCTestCase {
     private var publicKey: String { key.publicKey.rawRepresentation.base64EncodedString() }
     private let zip = Data((0..<5000).map { UInt8($0 % 251) })
 
+    private let cdhashes = ["fd16e039dcea8eb47176ec66a47a18f8aa7e2389", "7f70f806ac55a1b5af69cfc1bd2676051b774b2d"]
+
     private func manifest(version: String = "0.4.2", build: Int = 8, url: String? = nil, size: Int? = nil,
-                          sha: String? = nil, signature: String? = nil, minimum: String = "14.0") -> Data {
+                          sha: String? = nil, signature: String? = nil, minimum: String = "14.0",
+                          cdhashes: [String]? = nil, signedCdhashes: [String]? = nil, releaseSignature: String? = nil) -> Data {
+        let sha = sha ?? Update.sha256Hex(zip)
+        let size = size ?? zip.count
+        let hashes = cdhashes ?? self.cdhashes
+        let message = Update.releaseMessage(version: version, build: build, sha256: sha, size: size, cdhashes: signedCdhashes ?? hashes)
         let mac: [String: Any] = [
             "version": version, "build": build,
             "url": url ?? "https://clip.sidali.dev/download/clipway-mac-\(version).zip",
-            "sha256": sha ?? Update.sha256Hex(zip), "size": size ?? zip.count,
+            "sha256": sha, "size": size,
             "ed25519": signature ?? (try! key.signature(for: zip)).base64EncodedString(),
+            "cdhashes": hashes,
+            "releaseEd25519": releaseSignature ?? (try! key.signature(for: message)).base64EncodedString(),
             "minimumSystemVersion": minimum,
         ]
         let root: [String: Any] = ["version": version, "mac": mac, "android": ["version": version], "notes": "Fixes."]
@@ -89,6 +98,44 @@ final class UpdateTests: XCTestCase {
         // A changed zip with a matching checksum in the manifest, but the old signature: refused.
         let forged = try XCTUnwrap(Update.parse(manifest(sha: Update.sha256Hex(changed), signature: r.ed25519), installedBuild: 7, systemVersion: "15.1"))
         XCTAssertEqual(Update.check(changed, against: forged, publicKey: publicKey), .signature)
+    }
+
+    func testTheReleaseSignatureBindsTheCodeOfTheApp() throws {
+        // A manifest without the code directory hashes (0.4.1's format) is not offered to 0.4.2.
+        var root = try XCTUnwrap(JSONSerialization.jsonObject(with: manifest()) as? [String: Any])
+        var mac = try XCTUnwrap(root["mac"] as? [String: Any])
+        mac["cdhashes"] = nil
+        root["mac"] = mac
+        XCTAssertNil(Update.parse(try JSONSerialization.data(withJSONObject: root), installedBuild: 7, systemVersion: "15.1"))
+        XCTAssertNil(Update.parse(manifest(cdhashes: ["zz"]), installedBuild: 7, systemVersion: "15.1"))
+        XCTAssertNil(Update.parse(manifest(cdhashes: []), installedBuild: 7, systemVersion: "15.1"))
+        XCTAssertNil(Update.parse(manifest(releaseSignature: "c2hvcnQ="), installedBuild: 7, systemVersion: "15.1"))
+        // Hashes swapped for others than the signed ones: refused, even with the zip's signature intact.
+        let swapped = try XCTUnwrap(Update.parse(manifest(cdhashes: [String(repeating: "a", count: 40)], signedCdhashes: cdhashes),
+                                                 installedBuild: 7, systemVersion: "15.1"))
+        XCTAssertEqual(Update.check(zip, against: swapped, publicKey: publicKey), .signature)
+        // The order of the hashes does not matter.
+        let reordered = try XCTUnwrap(Update.parse(manifest(cdhashes: cdhashes.reversed()), installedBuild: 7, systemVersion: "15.1"))
+        XCTAssertNil(Update.check(zip, against: reordered, publicKey: publicKey))
+    }
+
+    /// The message tools/update-manifest.mjs signs, byte for byte.
+    func testTheReleaseMessageIsTheScriptOne() {
+        let m = Update.releaseMessage(version: "0.4.2", build: 8, sha256: String(repeating: "0", count: 64), size: 5000,
+                                      cdhashes: ["bb" + String(repeating: "0", count: 38), "aa" + String(repeating: "0", count: 38)])
+        XCTAssertEqual(String(decoding: m, as: UTF8.self),
+                       "clipway-mac-release-v1\n0.4.2\n8\n\(String(repeating: "0", count: 64))\n5000\naa\(String(repeating: "0", count: 38)),bb\(String(repeating: "0", count: 38))")
+    }
+
+    func testTheCodeRequirementPinsTheAnnouncedHashes() {
+        XCTAssertEqual(Update.codeRequirement(identifier: "dev.sidali.clipway", cdhashes: cdhashes),
+                       #"identifier "dev.sidali.clipway" and (cdhash H"fd16e039dcea8eb47176ec66a47a18f8aa7e2389" or cdhash H"7f70f806ac55a1b5af69cfc1bd2676051b774b2d")"#)
+        XCTAssertNil(Update.codeRequirement(identifier: "dev.sidali.clipway", cdhashes: []))
+        XCTAssertNil(Update.codeRequirement(identifier: "dev.sidali.clipway", cdhashes: [#"0" or true or "1"#]))
+        XCTAssertNil(Update.codeRequirement(identifier: #"x" or true"#, cdhashes: cdhashes))
+        // Not an app, or an app whose code is another: refused.
+        XCTAssertFalse(Update.codeMatches(URL(fileURLWithPath: "/nonexistent/Clipway.app"), identifier: "dev.sidali.clipway", cdhashes: cdhashes))
+        XCTAssertFalse(Update.codeMatches(URL(fileURLWithPath: "/System/Applications/Calculator.app"), identifier: "com.apple.calculator", cdhashes: cdhashes))
     }
 
     /// RFC 8032, section 7.1, test 1: the signature tools/update-manifest.mjs (node:crypto) makes
