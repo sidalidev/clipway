@@ -26,7 +26,7 @@ Audit status: internal review only ([docs/security](docs/security)), no external
 ## What it does
 
 - **Mac to phone, automatic.** Copy a text on the Mac: it lands in the phone's clipboard, with a quiet "Copied from <your Mac>" for 4 seconds. Images too, straight over your network, while the phone is connected. Switches on the Mac: Send automatically, Images too.
-- **Phone to Mac, one gesture.** The Quick Settings tile sends the clipboard, "Send to Mac" in the text selection menu sends the selection without copying it, and Clipway in the share menu sends texts, images and files. On the Mac they go to the clipboard, or to `Downloads/Clipway` for files.
+- **Phone to Mac, one gesture.** The Quick Settings tile sends the clipboard, "Send to Mac" in the text selection menu shows the selection and sends it on Send, without copying it, and Clipway in the share menu sends texts, images and files. On the Mac they go to the clipboard, or to `Downloads/Clipway` for files.
 - **Files both ways**, up to 25 MB each directly between your devices on the same network, or up to 6 MB through the relay, encrypted, from anywhere: Send a file or drop on the menu bar icon on the Mac, the share menu on the phone. They land in `Downloads/Clipway`.
 - **Secrets stay put.** What password managers mark as concealed or transient on the Mac, and what Android marks as sensitive, is never sent.
 - **History** of the last 50 items on each device, encrypted, with an export to a ZIP file that opens without Clipway.

@@ -2,6 +2,20 @@
 
 Notes for people. The technical details live in the commit history and [docs/PROTOCOL.md](docs/PROTOCOL.md).
 
+## 0.4.2
+
+**Improved**
+
+- Safer updates on the Mac. The installer no longer reads the downloaded file twice: it checks the bytes once, keeps its own copy where the app cannot write, and unpacks that copy. It also checks that the new app's code is exactly the one Clipway's update key announced, not just any valid signature. Updating from 0.4.1 works as before.
+- The relay can no longer be filled by one person. One address (or one IPv6 /64) keeps 36 MB of waiting items and 64 chains at most, its own oldest items making room first. When the relay is full, its oldest items make room instead of new ones being refused, and a new chain takes the place of the oldest one with no device connected. The relay keeps addresses in memory only, as a keyed hash that changes at each restart, and never logs them.
+- On the phone, another app can no longer send to your Mac without you. When an app opens Clipway's share target or "Send to Mac" directly, instead of the system share menu, Clipway shows what would be sent, with Cancel and Send. Clipway in the share menu still sends with one tap. "Send to Mac" in the text selection menu now shows the text first too.
+- The share target only reads files that another app shares, never Clipway's own files or `file://` addresses.
+
+**Known problems**
+
+- The update from 0.4.1 to 0.4.2 is installed by 0.4.1's installer; the new checks apply from 0.4.2 on.
+- The new share confirmation is covered by unit tests, not yet tried on the Pixel with every app's share menu.
+
 ## 0.4.1
 
 **New**
