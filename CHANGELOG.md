@@ -2,6 +2,12 @@
 
 Notes for people. The technical details live in the commit history and [docs/PROTOCOL.md](docs/PROTOCOL.md).
 
+## Relay update (2026-12-20)
+
+**Improved**
+
+- The relay uses a fixed version of its WebSocket library (ws 8.23): a client could make it use more and more memory by flooding it with pings. The apps are unchanged.
+
 ## 0.4.2
 
 **Improved**
