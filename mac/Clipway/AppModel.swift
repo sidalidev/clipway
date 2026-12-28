@@ -98,6 +98,11 @@ final class AppModel {
         let name: String?
     }
     @ObservationIgnored private var store: HistoryStore?
+    /// When anything last moved: an item sent or received, a copy seen, the menu or a window used.
+    /// A newer version does not install by itself right after (Updater).
+    @ObservationIgnored private(set) var lastActivity = Date.distantPast
+    /// Items being prepared or fetched, off the main thread.
+    @ObservationIgnored private var working = 0
     @ObservationIgnored private var echo = EchoGuard()
     @ObservationIgnored private var recency = ClipboardRecency()
     @ObservationIgnored private var thumbnails: [String: NSImage] = [:]
@@ -148,6 +153,23 @@ final class AppModel {
             deviceId = ClipwayCrypto.randomId()
             if !preview { defaults.set(deviceId, forKey: Keys.deviceId) }
         }
+    }
+
+    /// Something is on its way that a restart would lose or break: an item that the relay has not
+    /// stored yet, an image or a file being prepared, offered, fetched or put back together.
+    var isBusy: Bool {
+        working > 0 || !fallbacks.isEmpty || direct.hasOffers || (engine?.isBusy ?? false)
+    }
+
+    func touch() { lastActivity = Date() }
+
+    /// Before an update opens the new version: the clipboard, the relay and the local network are
+    /// let go, as when Clipway quits, so that two versions never work at the same time.
+    func rest() {
+        pasteboard.stop()
+        engine?.disconnected()
+        client.stop()
+        direct.close()
     }
 
     var me: Device { Device(id: deviceId, name: deviceName, kind: .mac) }
@@ -421,6 +443,7 @@ final class AppModel {
     private func pasteboardChanged(_ board: NSPasteboard) {
         guard Power.mayAutoSend(paired: isPaired, erased: link == .erasedElsewhere, paused: paused, sendAutomatically: sendAutomatically) else { return }
         trace("pasteboard changed")
+        touch()
         switch PasteboardRule.decide(pasteboard.types(), imagesToo: imagesToo) {
         case .text:
             guard let text = board.string(forType: .string), !text.isEmpty else { return }
@@ -438,8 +461,10 @@ final class AppModel {
                 return
             }
             guard let data = board.data(forType: NSPasteboard.PasteboardType(type)) else { return }
+            working += 1
             Task {
                 let png = await Task.detached(priority: .userInitiated) { Pasteboard.png(from: data, type: type) }.value
+                self.working -= 1
                 guard let png else { return }
                 guard png.count <= ClipwayCrypto.fileMax else {
                     self.show("Too large to send automatically")
@@ -459,6 +484,7 @@ final class AppModel {
 
     func send(type: ItemType, content: Data, mime: String, name: String? = nil, path: String? = nil, automatic: Bool) {
         guard let keys, let engine else { return }
+        touch()
         let now = Self.nowMs()
         let fp = keys.fingerprint(content)
         if automatic && echo.isEcho(fp, now: now) { return }
@@ -509,7 +535,9 @@ final class AppModel {
         let offerPort = port
         let offerHosts = hosts
         let throughRelay = relayed
+        working += 1
         Task {
+            defer { self.working -= 1 }
             let built = try? await Task.detached(priority: .userInitiated) {
                 type == .text
                     ? try ItemCodec.build(keys: keys, type: .text, item: item, device: device, ts: now, content: content)
@@ -536,7 +564,9 @@ final class AppModel {
         let now = Self.nowMs()
         trace("direct transfer failed: \(f.content.count) bytes through the relay instead")
         finishStatus(offer, .sending)
+        working += 1
         Task {
+            defer { self.working -= 1 }
             let built = try? await Task.detached(priority: .userInitiated) {
                 try ItemCodec.chunked(keys: keys, device: device, ts: now, media: f.type, mime: f.mime, name: f.name, content: f.content)
             }.value
@@ -611,6 +641,7 @@ final class AppModel {
 
     private func finishStatus(_ item: String, _ status: HistoryEntry.Status) {
         trace("sent item \(item.prefix(6)): \(status.rawValue)")
+        touch()
         store?.update(item) { $0.status = status }
         if let store { history = store.entries }
         if history.first(where: { $0.direction == .sent })?.id == item { lastStatus = status }
@@ -631,6 +662,7 @@ final class AppModel {
     private func handle(_ incoming: SyncEngine.Incoming) -> Bool {
         let head = incoming.head
         trace("received \(head.type.rawValue), \(incoming.content?.count ?? 0) bytes, seq \(incoming.seq)")
+        touch()
         if head.device.kind == .android || head.type == .hello {
             learnPeer(head.device.name, hello: head.type == .hello)
         }
@@ -666,6 +698,7 @@ final class AppModel {
         let label = head.name ?? (media == .image ? "an image" : "a file")
         let debug = Self.isDebugBuild
         trace("fetching \(media.rawValue) directly, \(head.size ?? 0) bytes")
+        working += 1
         Task.detached(priority: .userInitiated) { [weak self] in
             let result = Direct.fetch(keys: keys, head: head, debug: debug) { content in
                 let saved = DispatchQueue.main.sync {
@@ -678,6 +711,8 @@ final class AppModel {
     }
 
     private func fetched(_ head: Head, label: String, result: Direct.Fetched) {
+        working -= 1
+        touch()
         let from = head.device.name
         let status: String
         // A 0.4 sender sends a content of 6 MB at most through the relay instead: nothing to say yet.

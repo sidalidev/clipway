@@ -42,6 +42,7 @@ final class WindowRouter: NSObject, NSWindowDelegate {
     }
 
     func show(_ screen: Screen) {
+        model.touch()
         if let window = windows[screen] {
             NSApp.activate()
             window.makeKeyAndOrderFront(nil)
@@ -69,6 +70,7 @@ final class WindowRouter: NSObject, NSWindowDelegate {
         guard let window = notification.object as? NSWindow,
               let screen = windows.first(where: { $0.value === window })?.key else { return }
         windows[screen] = nil
+        model.touch()
         // Closing a window that pairs nearby ends the attempt (Status 02 to the phone).
         if screen == .pair || screen == .key { model.nearby.stop(owner: screen.rawValue) }
     }

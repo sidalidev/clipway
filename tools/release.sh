@@ -7,7 +7,7 @@
 #    relay), CHANGELOG.md has the section, tests pass (relay, ClipwayCore, Android JVM).
 # 2. Android: signed release APK (keystore in ~/.clipway, see android/README.md), one signer, the
 #    certificate of SECURITY.md, package and version checked with aapt2, repository checks.
-# 3. Mac: Release build signed ad hoc, zipped with ditto.
+# 3. Mac: Release build signed ad hoc, without the test paths of debug builds, zipped with ditto.
 # 4. update.json: SHA-256 and size of both, the APK's certificate, the Ed25519 signature of the zip
 #    and of the release (the zip and the code directory hashes of the Mac app, per architecture;
 #    key ~/.clipway/update-ed25519.pem, never in the repository), checked against the public key
@@ -89,6 +89,11 @@ APP="$ROOT/mac/build/Clipway.app"
 [ "$(defaults read "$APP/Contents/Info" CFBundleVersion)" = "$CODE" ] || fail "Mac build differs"
 [ -d "$APP/Contents/XPCServices/ClipwayUpdater.xpc" ] || fail "the update installer is missing from the app"
 codesign --verify --deep --strict "$APP" || fail "invalid code signature"
+# The test paths of debug builds (a test key and manifest, launch arguments) are not in a release.
+if strings -a "$APP/Contents/MacOS/Clipway" "$APP/Contents/XPCServices/ClipwayUpdater.xpc/Contents/MacOS/ClipwayUpdater" \
+  | grep -E 'ClipwayUpdateTest|debug-(update|busy|menu|trace|pasteboard|relay|join|pair|send|erase|nearby)|snapshots'; then
+  fail "the release build carries test paths of debug builds"
+fi
 ZIP="$OUT/clipway-mac-$VERSION.zip"
 (cd "$(dirname "$APP")" && ditto -c -k --keepParent Clipway.app "$ZIP")
 CDHASH="$(codesign -dvvv "$APP" 2>&1 | sed -n 's/^CDHash=//p')"

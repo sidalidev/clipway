@@ -192,6 +192,53 @@ final class SyncEngineTests: XCTestCase {
         XCTAssertEqual(statuses.last?.1, .delivered)
     }
 
+    func testBusyWhileAnItemIsOnItsWay() throws {
+        let e = makeEngine()
+        XCTAssertFalse(e.isBusy)
+        // Queued while the connection is down: it waits for the relay, however long. Not busy.
+        e.enqueue(try text("a", from: mac))
+        XCTAssertEqual(e.pendingCount, 1)
+        XCTAssertFalse(e.isBusy)
+        e.connected()
+        XCTAssertTrue(e.isBusy, "connected, and an item to send")
+        e.receive("{\"kind\":\"welcome\",\"v\":1,\"epoch\":\"e1\",\"devices\":2,\"limits\":{\"parts\":97}}")
+        e.receive("{\"kind\":\"synced\",\"last\":0}")
+        let ref = sent.last?["ref"] as! Int
+        XCTAssertTrue(e.isBusy)
+        e.receive("{\"kind\":\"stored\",\"ref\":\(ref),\"seq\":1}")
+        XCTAssertFalse(e.isBusy, "stored by the relay")
+
+        // A photo from the phone, part by part: busy until the last part.
+        let photo = try ItemCodec.chunked(keys: keys, device: phone, ts: clock, media: .image, mime: "image/jpeg", name: "IMG.jpg",
+                                          content: Data((0..<150_000).map { UInt8($0 % 7) }))
+        XCTAssertGreaterThan(photo.envelopes.count, 2)
+        for (i, blob) in photo.envelopes.enumerated() {
+            XCTAssertTrue(e.receive("{\"kind\":\"item\",\"seq\":2,\"part\":\(i),\"parts\":\(photo.envelopes.count),\"ts\":\(clock),\"blob\":{\"nonce\":\"\(blob.nonce)\",\"enc\":\"\(blob.enc)\"}}"))
+            XCTAssertEqual(e.isBusy, i < photo.envelopes.count - 1)
+        }
+        XCTAssertEqual(received.count, 1)
+
+        // The relay asks to try again later: the item waits for it, and holds nothing back
+        // until its next try.
+        e.enqueue(try text("b", from: mac))
+        let again = sent.last?["ref"] as! Int
+        XCTAssertTrue(e.isBusy)
+        e.receive("{\"kind\":\"error\",\"ref\":\(again),\"code\":\"quota\",\"message\":\"full\"}")
+        XCTAssertEqual(e.pendingCount, 1)
+        XCTAssertFalse(e.isBusy, "waiting for the relay")
+        clock += SyncEngine.retryDelayMs
+        XCTAssertTrue(e.isBusy, "due again")
+        e.pump()
+        e.receive("{\"kind\":\"stored\",\"ref\":\(sent.last?["ref"] as! Int),\"seq\":3}")
+        XCTAssertFalse(e.isBusy)
+
+        // Half an item, then the connection drops: nothing is on its way any more.
+        XCTAssertTrue(e.receive("{\"kind\":\"item\",\"seq\":4,\"part\":0,\"parts\":\(photo.envelopes.count),\"ts\":\(clock),\"blob\":{\"nonce\":\"\(photo.envelopes[0].nonce)\",\"enc\":\"\(photo.envelopes[0].enc)\"}}"))
+        XCTAssertTrue(e.isBusy)
+        e.disconnected()
+        XCTAssertFalse(e.isBusy)
+    }
+
     func testRelayErrors() throws {
         let e = makeEngine()
         e.connected()

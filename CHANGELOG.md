@@ -2,6 +2,27 @@
 
 Notes for people. The technical details live in the commit history and [docs/PROTOCOL.md](docs/PROTOCOL.md).
 
+## 0.4.3
+
+**New**
+
+- On the Mac, updates install by themselves. Until now the menu only offered a new version, and a Mac whose menu nobody opens stayed on its old one. Clipway now downloads the new version, checks it as before, replaces itself and opens again, with no question, and without coming to the front. It waits until you are not using it: nothing being sent or received, no window or menu of Clipway open, and nothing copied or received for half a minute. Turn it off in Settings, Automatic updates: Clipway then looks for a new version only when you click Check for Updates, and installs it after a click.
+- After an update, the Mac's menu names the new version once, with What's New.
+
+**Improved**
+
+- Check for Updates… in the Mac's menu says its answer: up to date, the new version with Install or Later, or that the server could not be reached. Before, it said nothing when there was nothing new.
+- An update that cannot install by itself says why, under its offer in the menu, in Settings and in one notification: for example when Clipway sits in a folder it cannot write to.
+- The Mac no longer follows a redirect when it checks for an update or downloads one, and never reads more than the announced size: nothing is asked of another address than clip.sidali.dev.
+- Before the new version opens, the old one lets go of the clipboard and the relay, so that two versions never work at the same time.
+- The privacy policy, What leaves your device and the threat model say that the Mac now downloads and installs a new version without a click, and what that changes: someone who had both Clipway's update key and its server could install code on a Mac without anybody clicking.
+- The phone app is the same as 0.4.2, apart from its number and these texts.
+
+**Known problems**
+
+- 0.4.1 and 0.4.2 only offer updates: this one still needs a click in their menu (Update to Clipway 0.4.3…, then Install), or a download from the releases page. From 0.4.3 on, the next ones install by themselves.
+- An update that is due while a window of Clipway stays open waits until the window is closed.
+
 ## Relay update (2026-12-20)
 
 **Improved**

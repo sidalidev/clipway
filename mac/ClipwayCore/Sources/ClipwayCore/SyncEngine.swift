@@ -103,6 +103,15 @@ public final class SyncEngine {
     /// Items waiting for stored.
     public var pendingCount: Int { outbox.count }
 
+    /// Something is on its way on this connection: an item sent or about to be, that the relay
+    /// has not stored yet, or one whose parts are still arriving. Not what waits for the relay,
+    /// however long: the connection is down, or the relay asked to try again later.
+    public var isBusy: Bool {
+        guard phase != .offline else { return false }
+        let t = now()
+        return partial != nil || outbox.contains { $0.ref != nil || $0.retryAt <= t }
+    }
+
     // MARK: Connection
 
     public func connected() {

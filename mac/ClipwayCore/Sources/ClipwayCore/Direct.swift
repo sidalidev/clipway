@@ -244,6 +244,9 @@ public enum Direct {
 
         public func isOpen(_ transfer: String) -> Bool { lock.withLock { pending[transfer] != nil } }
 
+        /// An offer is open: the other device may be fetching it, or about to.
+        public var hasOffers: Bool { lock.withLock { !pending.isEmpty } }
+
         /// Starts listening if needed and registers the offer. Returns the port.
         public func offer(transfer: String, key: SymmetricKey, content: Data, onOutcome: @escaping @Sendable (Outcome) -> Void) throws -> Int {
             guard content.count <= ClipwayCrypto.fileMax else { throw ItemCodec.Failure.tooBig }

@@ -142,12 +142,18 @@ struct SettingsView: View {
         switch Updater.shared.state {
         case .checking: return "Checking…"
         case .upToDate: return "Clipway is up to date."
-        case .available(let r): return "Clipway \(r.version) is available."
+        case .available(let r):
+            if let reason = Updater.shared.refusal { return "Clipway \(r.version) was not installed. \(reason)" }
+            return Updater.shared.automatic
+                ? "Clipway \(r.version) is available. It installs by itself when you are not using Clipway."
+                : "Clipway \(r.version) is available."
         case .downloading: return "Downloading the update…"
         case .installing: return "Checking the signature and installing…"
         case .failed(let message): return message
         case .idle:
-            return "Checks clip.sidali.dev at launch and once a day, without any identifier. Installs only after you click Install, and only a version signed with Clipway's key."
+            return Updater.shared.automatic
+                ? "Checks clip.sidali.dev at launch and once a day, without any identifier. A new version signed with Clipway's key installs by itself, when you are not using Clipway."
+                : "Off: Clipway looks for a new version only when you click Check for Updates, and installs it only after you click Install."
         }
     }
 

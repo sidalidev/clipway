@@ -16,13 +16,12 @@ enum ClipwayMain {
             exit(NearbyVectorsCheck.run(path: path))
         }
         #endif
-        // Opened by an update: the previous version quits first (Updater.relaunch).
-        Updater.waitForPreviousInstance()
         let app = NSApplication.shared
         let delegate = AppDelegate()
         Self.delegate = delegate
         app.delegate = delegate
-        DockIcon.apply(DockIcon.isOn())
+        // A copy made to try updates stays out of the Dock (debug builds only).
+        DockIcon.apply(DockIcon.isOn() && !Updater.isTestCopy)
         app.run()
     }
 }
@@ -42,6 +41,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             return
         }
         #endif
+        // Is this the first run of a newer version? The menu says so once.
+        let updater = Updater.shared
+        updater.noteLaunch()
         let model = AppModel()
         let router = WindowRouter(model: model)
         let status = StatusItemController(model: model, router: router)
@@ -49,18 +51,45 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         self.model = model
         self.router = router
         statusItem = status
-        model.start()
-        Updater.shared.start()
+        // A copy made to try updates leaves the clipboard and the relay alone (debug builds only).
+        if !Updater.isTestCopy { model.start() }
+        // A newer version installs by itself only when Clipway is left alone: nothing on its way,
+        // no window, no menu, no panel of Clipway open, and nothing that moved a moment ago.
+        updater.busy = { [weak model, weak router, weak status] in
+            #if DEBUG
+            if DebugArguments.busy { return true }
+            #endif
+            return (model?.isBusy ?? false) || (router?.hasOpenWindow ?? false) || (status?.menuIsOpen ?? false) || NSApp.modalWindow != nil
+        }
+        updater.lastActivity = { [weak model] in model?.lastActivity ?? .distantPast }
+        updater.willRelaunch = { [weak model] in model?.rest() }
+        updater.start()
         #if DEBUG
         if CommandLine.arguments.contains("--debug-menu") {
             Task { @MainActor in
                 try? await Task.sleep(nanoseconds: 2_000_000_000)
                 for title in status.debugMenuTitles() { model.trace("menu: \(title)") }
             }
+            // And again after each update check, and after an update that failed by itself.
+            updater.debugChecked = { for title in status.debugMenuTitles() { model.trace("menu: \(title)") } }
+        }
+        if CommandLine.arguments.contains("--debug-trace-busy") {
+            // Each time work starts or ends, for mac/tools/e2e.sh: what holds an update back must
+            // not stay set once the work is over.
+            var last: Bool?
+            let timer = Timer(timeInterval: 0.05, repeats: true) { _ in
+                MainActor.assumeIsolated {
+                    guard model.isBusy != last else { return }
+                    last = model.isBusy
+                    model.trace("busy \(model.isBusy)")
+                }
+            }
+            RunLoop.main.add(timer, forMode: .common)
         }
         if DebugArguments.run(model) { return }
         #endif
-        if !model.isPaired { router.show(.welcome) }
+        // A copy made to try updates opens no window (debug builds only).
+        if !model.isPaired, !Updater.isTestCopy { router.show(.welcome) }
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
@@ -126,6 +155,10 @@ enum NearbyVectorsCheck {
 /// through the same code as the screens.
 @MainActor
 enum DebugArguments {
+    /// `--debug-busy [seconds]`: plays an item on its way, for so many seconds or for as long as
+    /// the app runs (mac/tools/e2e-update.sh). No update installs by itself meanwhile.
+    static var busy = false
+
     /// Returns true when an argument was handled (no first-launch window then).
     static func run(_ model: AppModel) -> Bool {
         let args = CommandLine.arguments
@@ -134,6 +167,20 @@ enum DebugArguments {
             return args[i + 1]
         }
         var handled = false
+        if args.contains("--debug-busy") {
+            busy = true
+            if let seconds = value("--debug-busy").flatMap(Double.init) {
+                Task { @MainActor in
+                    try? await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
+                    busy = false
+                    // The item arrived: that is something that moved.
+                    model.touch()
+                    print("clipway: the test work is over")
+                    fflush(stdout)
+                }
+            }
+            handled = true
+        }
         if let relay = value("--debug-relay") {
             model.trace("relay: \(model.setRelay(relay) ?? "set")")
             handled = true

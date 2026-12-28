@@ -10,6 +10,9 @@
 //        --key <Ed25519 private key, PEM> --public-key <base64, Update.publicKey of mac/ClipwayCore>
 //        [--base https://clip.sidali.dev]
 //
+// --base is an https origin, or http://127.0.0.1:<port> for the tests of debug builds on this
+// computer (mac/tools/e2e-update.sh).
+//
 // The private key only signs here, on the computer that publishes; it is never in the repository or
 // on the server. The signature is checked again with --public-key (Update.publicKey of
 // mac/ClipwayCore) before anything is written, so a release signed with another key fails here
@@ -109,7 +112,7 @@ function main(argv) {
   const cdhashes = opt("cdhashes").toLowerCase().split(",").map((h) => h.trim()).filter(Boolean);
 
   if (!RE_VERSION.test(version)) throw new Error("--version: x.y.z expected");
-  if (!/^https:\/\/[a-z0-9.-]+$/.test(base)) throw new Error("--base: https://host expected");
+  if (!/^(https:\/\/[a-z0-9.-]+|http:\/\/127\.0\.0\.1:\d{1,5})$/.test(base)) throw new Error("--base: https://host expected");
   if (!Number.isInteger(versionCode) || versionCode <= 0) throw new Error("--version-code: a positive integer expected");
   if (!Number.isInteger(build) || build <= 0) throw new Error("--mac-build: a positive integer expected");
   if (!RE_HEX64.test(certSha256)) throw new Error("--cert-sha256: 64 hex characters expected");

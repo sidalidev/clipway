@@ -43,7 +43,7 @@ public enum ClipwayInfo {
     /// Reference relay, the default in both apps. Configurable in Settings.
     public static let defaultRelay = "https://clip.sidali.dev"
     /// Date of the newest review in docs/security (a test checks that they match).
-    public static let lastSecurityReview = "2026-10-27"
+    public static let lastSecurityReview = "2026-12-28"
     public static let contact = "contact@sidali.dev"
     public static let website = "https://sidali.dev"
 }

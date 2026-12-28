@@ -9,7 +9,7 @@ final class Pasteboard {
     static let interval: TimeInterval = 0.3
     static let sourceMarker = "dev.sidali.clipway"
 
-    private let board = NSPasteboard.general
+    private let board = Pasteboard.system
     private var timer: Timer?
     private var lastCount: Int
     private var ownCounts: [Int] = []
@@ -17,7 +17,19 @@ final class Pasteboard {
     var onChange: (@MainActor (NSPasteboard) -> Void)?
 
     init() {
-        lastCount = NSPasteboard.general.changeCount
+        lastCount = board.changeCount
+    }
+
+    /// The system clipboard. A debug build started with `--debug-pasteboard <name>` uses a
+    /// pasteboard of its own instead: mac/tools/e2e.sh never touches what the person copied.
+    private static var system: NSPasteboard {
+        #if DEBUG
+        let args = CommandLine.arguments
+        if let i = args.firstIndex(of: "--debug-pasteboard"), i + 1 < args.count {
+            return NSPasteboard(name: NSPasteboard.Name(args[i + 1]))
+        }
+        #endif
+        return .general
     }
 
     func start() {

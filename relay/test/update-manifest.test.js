@@ -71,11 +71,12 @@ test("command line: writes update.json, refuses another key", (t) => {
   writeFileSync(key, pem);
   const arm = "fd16e039dcea8eb47176ec66a47a18f8aa7e2389";
   const intel = "7f70f806ac55a1b5af69cfc1bd2676051b774b2d";
-  const run = ({ version = "0.4.1", out = "out", pub = publicKeyBase64(pem), cdhashes = `${arm},${intel}` } = {}) =>
+  const run = ({ version = "0.4.1", out = "out", pub = publicKeyBase64(pem), cdhashes = `${arm},${intel}`, base } = {}) =>
     execFileSync(process.execPath, [
       TOOL, "--version", version, "--out", path.join(dir, out), "--notes", notes,
       "--apk", apk, "--version-code", "7", "--cert-sha256", "0B:48:" + "ab".repeat(30),
       "--zip", zip, "--mac-build", "7", "--cdhashes", cdhashes, "--key", key, "--public-key", pub,
+      ...(base ? ["--base", base] : []),
     ], { stdio: "pipe" });
   run();
   const m = JSON.parse(readFileSync(path.join(dir, "out/update.json"), "utf8"));
@@ -107,4 +108,14 @@ test("command line: writes update.json, refuses another key", (t) => {
   assert.throws(() => readFileSync(path.join(dir, "other/update.json")));
   // Files not named after the version.
   assert.throws(() => run({ version: "0.4.2", out: "other" }));
+
+  // Another origin: https, or this computer for the tests of debug builds. Nothing else.
+  run({ out: "local", base: "http://127.0.0.1:8123/" });
+  assert.equal(JSON.parse(readFileSync(path.join(dir, "local/update.json"), "utf8")).mac.url, "http://127.0.0.1:8123/download/clipway-mac-0.4.1.zip");
+  run({ out: "mine", base: "https://relay.example.org" });
+  assert.equal(JSON.parse(readFileSync(path.join(dir, "mine/update.json"), "utf8")).android.url, "https://relay.example.org/download/clipway-0.4.1.apk");
+  for (const base of ["http://clip.sidali.dev", "http://127.0.0.1", "http://192.168.1.10:8123", "https://clip.sidali.dev/path", "ftp://127.0.0.1:21"]) {
+    assert.throws(() => run({ out: "elsewhere", base }));
+  }
+  assert.throws(() => readFileSync(path.join(dir, "elsewhere/update.json")));
 });

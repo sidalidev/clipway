@@ -9,6 +9,8 @@ final class StatusItemController: NSObject, NSMenuDelegate, NSWindowDelegate, NS
     private let model: AppModel
     private let router: WindowRouter
     private let menu = NSMenu()
+    /// The menu is open: no update installs by itself under it (Updater).
+    private(set) var menuIsOpen = false
 
     init(model: AppModel, router: WindowRouter) {
         self.model = model
@@ -43,6 +45,17 @@ final class StatusItemController: NSObject, NSMenuDelegate, NSWindowDelegate, NS
     }
 
     // MARK: Menu
+
+    func menuWillOpen(_ menu: NSMenu) {
+        menuIsOpen = true
+        model.touch()
+    }
+
+    func menuDidClose(_ menu: NSMenu) {
+        menuIsOpen = false
+        model.touch()
+        Updater.shared.noticed()
+    }
 
     func menuNeedsUpdate(_ menu: NSMenu) {
         menu.removeAllItems()
@@ -108,15 +121,28 @@ final class StatusItemController: NSObject, NSMenuDelegate, NSWindowDelegate, NS
         }
         menu.addItem(action("Settings…", #selector(openSettings), key: ","))
         menu.addItem(.separator())
-        if let release = Updater.shared.available {
-            menu.addItem(action("Update to Clipway \(release.version)…", #selector(checkUpdates)))
-        } else {
-            menu.addItem(action("Check for Updates…", #selector(checkUpdates)))
-        }
+        addUpdateItems()
         menu.addItem(action("About Clipway", #selector(openAbout)))
         menu.addItem(action("What leaves your device", #selector(openWhatLeaves)))
         menu.addItem(.separator())
         menu.addItem(action("Quit Clipway", #selector(quit), key: "q"))
+    }
+
+    /// Updates (docs/UPDATES.md). A newer version installs by itself when Clipway is left alone;
+    /// until then the menu offers it, and says why under the offer if its download was refused.
+    /// The first time the menu opens after an update, it names the version that is now installed.
+    private func addUpdateItems() {
+        let updater = Updater.shared
+        if let release = updater.available {
+            menu.addItem(action("Update to Clipway \(release.version)…", #selector(installUpdate)))
+            if let reason = updater.refusal { menu.addItem(info(reason, symbol: nil)) }
+        } else {
+            if let version = updater.updatedTo {
+                menu.addItem(info("Updated to Clipway \(version)", symbol: "checkmark.circle"))
+                menu.addItem(action("What's New…", #selector(openChangelog)))
+            }
+            menu.addItem(action("Check for Updates…", #selector(checkUpdates)))
+        }
     }
 
     private var statusSymbol: String {
@@ -200,7 +226,9 @@ final class StatusItemController: NSObject, NSMenuDelegate, NSWindowDelegate, NS
     @objc private func openSettings() { router.show(.settings) }
     @objc private func openAbout() { router.show(.about) }
     @objc private func openWhatLeaves() { router.show(.whatLeaves) }
-    @objc private func checkUpdates() { Updater.shared.offer() }
+    @objc private func checkUpdates() { Updater.shared.check(manual: true, alerts: true) }
+    @objc private func installUpdate() { Updater.shared.offer() }
+    @objc private func openChangelog() { router.show(.changelog) }
     @objc private func quit() { NSApp.terminate(nil) }
 
     @objc private func sendFile() {

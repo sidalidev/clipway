@@ -1,6 +1,6 @@
 # Automatic updates
 
-Since 0.4.1 both apps update themselves, like Sonne and AImpire: one `update.json` is published with each release, the apps read it, check what they download, and install only after the person taps or clicks Install. No store, no account, no identifier.
+Since 0.4.1 both apps update themselves, like Sonne and AImpire: one `update.json` is published with each release, the apps read it and check what they download. The phone installs after a tap on Install and Android's own confirmation. Since 0.4.3 the Mac installs by itself, when you are not using Clipway. No store, no account, no identifier.
 
 ## Where it is hosted
 
@@ -38,9 +38,25 @@ Since 0.4.2 the Mac entry also carries `cdhashes`, the code directory hashes of 
 
 At launch (Mac: 3 seconds after; phone: when the app comes to the foreground, at most once a minute), then once a day (Mac: a timer; phone: the existing watchdog alarm, no new alarm or service), again an hour after a failure. Only when **Automatic updates** is on, which is the default (Mac: Settings; phone: Settings, Updates). "Check for updates" asks at once, also when the setting is off.
 
-The request carries no identifier: no cookie, no device id, no chain id, no system profile; the User-Agent is `Clipway-mac/<version>` or `Clipway-Android/<version>`. The server sees the IP address, as for any request (the web server in front of clip.sidali.dev keeps it 7 days, PRIVACY.md).
+The request carries no identifier: no cookie, no device id, no chain id, no system profile; the User-Agent is `Clipway-mac/<version>` or `Clipway-Android/<version>`. The server sees the IP address, as for any request (the web server in front of clip.sidali.dev keeps it 7 days, PRIVACY.md). Since 0.4.3 the Mac follows no redirect, for `update.json` or for the zip, so nothing is ever asked of another host, and it reads an answer only up to the size it expects (64 KB for the manifest, the announced size for the zip).
 
-A newer version (Android: higher `versionCode`; Mac: higher `build`, and a macOS at least `minimumSystemVersion`) shows a banner on the phone's Home screen and a menu item "Update to Clipway x.y.z…" on the Mac, plus one notification per version. Nothing downloads before Install.
+A newer version (Android: higher `versionCode`; Mac: higher `build`, and a macOS at least `minimumSystemVersion`) shows a banner on the phone's Home screen, and nothing downloads there before Install. On the Mac it installs by itself, as the next section says.
+
+## Mac: when the app installs
+
+Since 0.4.3 a newer version installs by itself, with nothing on screen: no question, no window, nothing that comes to the front. Until 0.4.2 the menu only offered it, and a Mac whose owner never opens that menu stayed on its old version. Three things hold the update back (`Update.installsItself`, ClipwayCore):
+
+- **Clipway is in the middle of something.** An item that the relay has not stored yet, an image or a file being prepared, offered, fetched or put back together, or a window, the menu or a panel of Clipway open. An update would cut it short, so it waits.
+- **Something moved less than 30 seconds ago**: an item sent or received, a copy seen, a window or the menu closed. The update never lands between two copies. What starts while the zip is on its way holds it back too: the zip is dropped, and asked for again later.
+- **Automatic updates is off.** Nothing is asked of the server and nothing installs. **Check for Updates** still asks, and offers what it finds.
+
+Meanwhile the menu offers **Update to Clipway x.y.z…** and Settings **Install x.y.z…** to whoever wants it at once: what is new, then Install or Later. Later puts it off for an hour at least. **Check for Updates…** in the menu says its answer in an alert: up to date, the newer version, or that the server could not be reached.
+
+Before the new version opens, the old one lets go of the clipboard, the relay and the local network, so that two versions never work at the same time. What the relay receives meanwhile waits there for the new version, a second or two. The new version opens behind the other apps.
+
+The first time the menu opens after an update, it names the version that is now installed, with **What's New…**, which opens the changelog kept in the app. It is said once. To know that an update happened, the app keeps the version it last ran.
+
+An install that fails by itself shows no alert. A download that did not finish is tried again an hour later. One that a check refused (below) is not asked for again by itself until Clipway is opened again: the menu and Settings keep the offer and say why, and one notification says so, once per version, because there is then something to do (move Clipway to Applications, or download the new version by hand).
 
 ## Android: checks and installation
 
@@ -60,9 +76,9 @@ Any failure deletes the file and says why in the banner (network, checksum, cert
 The Mac app is signed ad hoc (no Apple Developer ID) and sandboxed. A sandboxed app cannot replace itself, and everything it writes is quarantined, so the solution of AImpire (download, check the SHA-256, show the zip in the Finder) would leave the replacement to the person. Sparkle was considered: with an ad hoc signature its framework cannot be loaded under the hardened runtime without turning library validation off. Clipway does the third way, with no third-party code: an atomic replacement checked by SHA-256 and by an Ed25519 signature.
 
 1. `url` must be exactly `https://clip.sidali.dev/download/clipway-mac-<version>.zip` (`Update.parse`, ClipwayCore).
-2. After Install, the app downloads the zip into its container and checks the size, the SHA-256 and the **Ed25519 signature of the whole zip** against the public key compiled in the app (`Update.publicKey`). The private key is `~/.clipway/update-ed25519.pem` on the publisher's computer, mode 600, never in the repository or on the server.
+2. The app downloads the zip, never more than its announced size, and checks the size, the SHA-256 and the **Ed25519 signature of the whole zip** against the public key compiled in the app (`Update.publicKey`), then writes it into its container. The private key is `~/.clipway/update-ed25519.pem` on the publisher's computer, mode 600, never in the repository or on the server.
 3. The app hands the zip to **ClipwayUpdater.xpc**, an XPC service embedded in Clipway.app, reachable only by it, outside the sandbox and without any entitlement. It trusts nothing the app says, and never reads twice a file the app can write: it reads the zip once (no link followed, a regular file of the announced size, not memory-mapped), checks those bytes again (size, SHA-256, the signature of the zip and of the release), writes those same bytes into a folder of its own (mode 700, in its temporary folder, out of the app's reach), and unpacks that copy with `ditto` (without quarantine) into a hidden folder next to Clipway.app (mode 700). It then checks that the folder holds only `Clipway.app`, that its bundle id is the installed one's, that its version and build are the announced ones and its build is higher (no downgrade), and that its code signature is valid and is exactly the announced one: strict validation of every architecture and of the nested code, against the requirement `identifier "<installed bundle id>" and (cdhash H"<hash>" or ...)` built from the signed `cdhashes` (Security framework, `SecStaticCodeCheckValidityWithErrors`). An ad hoc signature proves nothing by itself; the pinned hashes do. Then it swaps the two apps in **one atomic rename** (`renamex_np`, `RENAME_SWAP`) and deletes the old one. Any failure leaves the installed app untouched.
-4. The app opens the new version and quits.
+4. The app lets go of the clipboard and the relay, opens the new version behind the other apps, and quits. The old version quits whether the new one opened or not, after three tries a second apart: its files are no longer there.
 
 If Clipway.app sits in a folder the person cannot write to, the update says so: move Clipway to Applications, or download the zip by hand.
 
@@ -88,6 +104,8 @@ CLIPWAY_VPS=user@host CLIPWAY_RELEASES_DIR=/path/to/releases tools/publish.sh <v
 ## Tests
 
 - Relay: `relay/test/update.test.js` (routes, strict names, links, folders, broken manifests), `relay/test/update-manifest.test.js` (the Ed25519 signature with RFC 8032 test 1, the command line).
-- Mac: `UpdateTests` (manifest, host, versions, size, checksum, signature, the RFC 8032 vector signed by Node and checked by CryptoKit, the unpacked app), `KeySealTests`.
+- Mac: `UpdateTests` (manifest, host, versions, size, checksum, signature, the RFC 8032 vector signed by Node and checked by CryptoKit, the unpacked app, when a check is due, when a newer version installs by itself, the version named after an update), `SyncEngineTests` and `DirectTests` (what counts as an item on its way), `KeySealTests`.
 - Android: `UpdateCheckTest` (manifest, host, checksum, certificates, the pinned certificate equal to SECURITY.md's).
-- End to end on the Mac: a Debug build 0.4.1 (7) updated to 0.4.2 (8) through a local relay; a zip signed by another key refused by the app and, with the app's check skipped, by the installer service. For 0.4.2, again with the new installer: a release whose signed `cdhashes` do not match the app in the zip is refused ("The new app's code signature is not valid.") and the installed app is untouched; with the right hash it installs and opens.
+- End to end on the Mac: `mac/tools/e2e-update.sh`. It builds the Debug app twice (the version of `project.yml` and the next one), signs test releases with a key made on the spot, and tries them on copies in a temporary folder against a server on this Mac, in the sandbox and with the hardened runtime, without anybody clicking. It checks the menu, what the request carries, that no redirect is followed, every refusal (another key, a changed, longer or shorter zip, code directory hashes that are not the app's, an app that is not newer; by the app, and by the installer service alone), an update asked from the menu, and an update by itself: nothing while an item is on its way, nothing in the seconds after, then installed with no alert, the new version opened behind the other apps. A Clipway installed in /Applications is not touched. Debug builds only, never in a release: `--debug-update-install` (alerts printed and answered), `--debug-update-check`, `--debug-update-skip-app-check`, `--debug-busy [seconds]`, `--debug-menu`, and the `ClipwayUpdateTest` entry of a test copy's Info.plist (its key and its manifest on 127.0.0.1).
+- Against clip.sidali.dev itself, on 28 Dec 2026: a release build of 0.4.3's code, numbered 0.4.1 and run from a temporary folder, became the published 0.4.2 by itself in 6 seconds, with the same code directory hash as the published app, and without coming to the front.
+- Not tried by a script: what the alerts look like on screen, a window or the menu open at the moment an update is due (the rule is tested, the windows are not), and the notification of a refusal.

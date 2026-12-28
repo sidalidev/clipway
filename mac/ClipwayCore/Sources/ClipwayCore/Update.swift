@@ -73,6 +73,42 @@ public enum Update {
         }
     }
 
+    /// How long Clipway must have been left alone before a newer version installs by itself.
+    public static let settle: TimeInterval = 30
+
+    // MARK: When to check
+
+    /// Whether the periodic check is due: a day after the last answer, and never less than an hour
+    /// after the last try, which is when a failed one is tried again. A clock that was set back
+    /// does not stop the checks.
+    public static func checkDue(now: Date, lastCheck: Date?, lastAttempt: Date?) -> Bool {
+        if let lastCheck, (0..<interval).contains(now.timeIntervalSince(lastCheck)) { return false }
+        if let lastAttempt, (0..<retry).contains(now.timeIntervalSince(lastAttempt)) { return false }
+        return true
+    }
+
+    // MARK: When to install
+
+    /// Whether a newer version installs by itself now. Only when Automatic updates is on, and
+    /// never in the middle of something. `busy`: an item is on its way, or a window or the menu of
+    /// Clipway is open. `quietFor`: how long ago anything last moved (an item, a copy, a window);
+    /// the update waits for `settle` seconds of calm, so that it never lands between two copies.
+    /// A download that was refused is not asked for again by itself (it would be refused again).
+    /// `heldAt`: when an install last failed, or was put off with Later: not by itself again
+    /// within the hour.
+    public static func installsItself(automatic: Bool, busy: Bool, quietFor: TimeInterval, refused: Bool, now: Date, heldAt: Date?) -> Bool {
+        guard automatic, !busy, !refused, !(0..<settle).contains(quietFor) else { return false }
+        if let heldAt, (0..<retry).contains(now.timeIntervalSince(heldAt)) { return false }
+        return true
+    }
+
+    /// The version to name once in the menu after an update: the installed one, when the version
+    /// that ran before it was older. Nothing on a first launch, nor after a return to an older version.
+    public static func updatedTo(installed: String, lastRun: String?) -> String? {
+        guard let lastRun, compare(lastRun, installed) < 0 else { return nil }
+        return installed
+    }
+
     // MARK: Versions
 
     /// Compares "x.y.z" versions part by part (a missing part is 0, a suffix after "-" or "+" is ignored).
@@ -211,6 +247,24 @@ public enum Update {
               newInfo["CFBundleShortVersionString"] as? String == version
         else { return .version }
         return nil
+    }
+}
+
+extension Update {
+    /// The notes of a release (a section of CHANGELOG.md) without Markdown marks, cut to what an
+    /// alert can show.
+    public static func plainNotes(_ markdown: String, limit: Int = 700) -> String {
+        let plain = markdown.replacingOccurrences(of: "**", with: "").replacingOccurrences(of: "`", with: "")
+            .split(separator: "\n", omittingEmptySubsequences: false).map { line in
+                line.hasPrefix("- ") ? "• " + line.dropFirst(2) : Substring(line)
+            }.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+        return plain.count <= limit ? plain : plain.prefix(limit - 1).trimmingCharacters(in: .whitespacesAndNewlines) + "…"
+    }
+
+    /// Where a manifest comes from, as "scheme://host[:port]": the zip must come from there too.
+    public static func origin(of url: URL) -> String? {
+        guard let scheme = url.scheme, let host = url.host else { return nil }
+        return "\(scheme)://\(host)" + (url.port.map { ":\($0)" } ?? "")
     }
 }
 

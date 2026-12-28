@@ -24,8 +24,9 @@ final class Installer: NSObject, UpdaterService, @unchecked Sendable {
 
     private var publicKey: String {
         #if DEBUG
-        // Debug builds only: tests sign with a throwaway key, named in the Debug app's Info.plist.
-        if let key = Bundle(url: hostApp)?.object(forInfoDictionaryKey: "ClipwayUpdateTestKey") as? String { return key }
+        // Debug builds only: tests sign with a throwaway key, named in the Info.plist of the copy
+        // they made (mac/tools/e2e-update.sh).
+        if let test = Bundle(url: hostApp)?.object(forInfoDictionaryKey: "ClipwayUpdateTest") as? [String: String], let key = test["key"] { return key }
         #endif
         return Update.publicKey
     }

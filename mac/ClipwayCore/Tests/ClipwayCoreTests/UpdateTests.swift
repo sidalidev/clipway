@@ -169,4 +169,62 @@ final class UpdateTests: XCTestCase {
         let back = try JSONDecoder().decode(Update.Release.self, from: JSONEncoder().encode(r))
         XCTAssertEqual(back, r)
     }
+
+    // MARK: When to check, when to install
+
+    func testTheCheckIsDueOnceADayAndAnHourAfterAFailure() {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        XCTAssertTrue(Update.checkDue(now: now, lastCheck: nil, lastAttempt: nil), "never asked")
+        XCTAssertFalse(Update.checkDue(now: now, lastCheck: now.addingTimeInterval(-3_600), lastAttempt: now.addingTimeInterval(-3_600)))
+        XCTAssertTrue(Update.checkDue(now: now, lastCheck: now.addingTimeInterval(-86_400), lastAttempt: now.addingTimeInterval(-86_400)))
+        // A check that failed: again an hour later, not before.
+        XCTAssertFalse(Update.checkDue(now: now, lastCheck: now.addingTimeInterval(-90_000), lastAttempt: now.addingTimeInterval(-1_800)))
+        XCTAssertTrue(Update.checkDue(now: now, lastCheck: now.addingTimeInterval(-90_000), lastAttempt: now.addingTimeInterval(-3_600)))
+        // A clock that was set back does not stop the checks.
+        XCTAssertTrue(Update.checkDue(now: now, lastCheck: now.addingTimeInterval(500_000), lastAttempt: now.addingTimeInterval(500_000)))
+    }
+
+    func testANewerVersionInstallsItselfOnlyWhenClipwayIsLeftAlone() {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        func installs(automatic: Bool = true, busy: Bool = false, quietFor: TimeInterval = 3_600, refused: Bool = false, heldAt: Date? = nil) -> Bool {
+            Update.installsItself(automatic: automatic, busy: busy, quietFor: quietFor, refused: refused, now: now, heldAt: heldAt)
+        }
+        XCTAssertTrue(installs())
+        XCTAssertFalse(installs(automatic: false), "Automatic updates is off")
+        XCTAssertFalse(installs(busy: true), "an item is on its way, or a window is open")
+        XCTAssertFalse(installs(refused: true), "a refused download is not asked for again by itself")
+        // Not between two copies: half a minute of calm first.
+        XCTAssertFalse(installs(quietFor: 0))
+        XCTAssertFalse(installs(quietFor: Update.settle - 1))
+        XCTAssertTrue(installs(quietFor: Update.settle))
+        XCTAssertTrue(installs(quietFor: .infinity), "nothing moved since Clipway opened")
+        XCTAssertTrue(installs(quietFor: -500), "a clock that was set back does not hold updates back")
+        // After a failure or Later: not within the hour.
+        XCTAssertFalse(installs(heldAt: now.addingTimeInterval(-60)))
+        XCTAssertFalse(installs(heldAt: now.addingTimeInterval(-Update.retry + 1)))
+        XCTAssertTrue(installs(heldAt: now.addingTimeInterval(-Update.retry)))
+        XCTAssertTrue(installs(heldAt: now.addingTimeInterval(900)), "a clock that was set back")
+        XCTAssertFalse(installs(busy: true, heldAt: now.addingTimeInterval(-Update.retry)))
+    }
+
+    func testAnUpdateIsNamedOnceAndOnlyAnUpdate() {
+        XCTAssertEqual(Update.updatedTo(installed: "0.4.3", lastRun: "0.4.2"), "0.4.3")
+        XCTAssertEqual(Update.updatedTo(installed: "0.10.0", lastRun: "0.9.9"), "0.10.0")
+        XCTAssertNil(Update.updatedTo(installed: "0.4.3", lastRun: nil), "a first launch is not an update")
+        XCTAssertNil(Update.updatedTo(installed: "0.4.3", lastRun: "0.4.3"))
+        XCTAssertNil(Update.updatedTo(installed: "0.4.2", lastRun: "0.4.3"), "back to an older version")
+    }
+
+    func testNotesBecomePlainTextForAnAlert() {
+        XCTAssertEqual(Update.plainNotes("**Improved**\n\n- Updates install by `themselves`.\n- Faster.\n"), "Improved\n\n• Updates install by themselves.\n• Faster.")
+        let long = Update.plainNotes(String(repeating: "word ", count: 400))
+        XCTAssertEqual(long.count, 700)
+        XCTAssertTrue(long.hasSuffix("…"))
+    }
+
+    func testTheZipComesFromWhereTheManifestDoes() {
+        XCTAssertEqual(Update.origin(of: Update.manifestURL), Update.origin)
+        XCTAssertEqual(Update.origin(of: URL(string: "http://127.0.0.1:8123/update.json")!), "http://127.0.0.1:8123")
+        XCTAssertNil(Update.origin(of: URL(string: "update.json")!))
+    }
 }

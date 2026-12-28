@@ -6,19 +6,23 @@
 # The test client relay/tools/client.mjs plays the phone. The Mac app is the Debug build in
 # mac/build (./build.sh debug), driven by its debug-only launch arguments, which go through the
 # same code as the screens. The Debug build is its own app (dev.sidali.clipway.debug): it never
-# touches the key or the history of the installed Clipway. It checks, with the real pasteboard,
-# Keychain, Downloads and relay:
+# touches the key or the history of the installed Clipway. It reads and writes a pasteboard of its
+# own (--debug-pasteboard), not the clipboard: what you copied stays as it is, and a Clipway
+# installed on this Mac keeps running. It checks, with a real pasteboard, Keychain, Downloads and
+# relay:
 #   1. Mac to phone: a text copied on the Mac arrives, then is acknowledged (Delivered).
-#   2. Phone to Mac: a text arrives on the pasteboard (pbpaste), and is not sent back (echo).
+#   2. Phone to Mac: a text arrives on the pasteboard, and is not sent back (echo).
 #   3. Concealed content (password managers) is never sent; a text over 64 KB is not sent.
 #   4. Images go directly, never through the relay: an image copied on the Mac reaches the phone
 #      as PNG; an image from the phone lands on the pasteboard.
 #   5. A 3 MB file from the phone lands in ~/Downloads/Clipway, same SHA-256, quarantined.
 #   6. A 3 MB file from the Mac arrives whole; the relay never held more than a short offer.
-#   7. A file offered from an address the Mac cannot reach: the Mac answers "unreachable".
+#   7. A file offered from an address the Mac cannot reach: the Mac answers "unreachable", waits
+#      for it through the relay when it is 6 MB at most, and says why it cannot come otherwise.
 #   8. Erased from the phone (close code 4001): the Mac stops, and stays stopped after a restart.
 #   9. Erase everything: the relay forgets the chain, the Keychain items and the history are gone.
-# The pasteboard is overwritten by the test (text only is restored at the end).
+#  10. What holds an update back (docs/UPDATES.md): the Mac is busy while a file is on its way,
+#      and no longer once everything arrived.
 set -euo pipefail
 export LANG=en_US.UTF-8
 cd "$(dirname "$0")/.."
@@ -36,17 +40,18 @@ ok() { echo "  ok    $*"; pass=$((pass + 1)); }
 ko() { echo "  FAIL  $*"; fail=$((fail + 1)); }
 
 [ -x "$APP" ] || { echo "Build the Debug app first: mac/build.sh debug"; exit 1; }
-pgrep -f "Clipway.app/Contents/MacOS/Clipway" >/dev/null && { echo "Quit Clipway first (the installed app would also watch the pasteboard)."; exit 1; }
 
-# Helper to read and write the pasteboard from Swift (types, PNG, concealed text).
+# The test's own pasteboard, and a helper to read and write it from Swift (text, types, PNG,
+# concealed text). The clipboard itself is never read or written.
+PB_NAME="dev.sidali.clipway.e2e.$$"
 cat > "$WORK/pb.swift" <<'EOF'
 import AppKit
-let pb = NSPasteboard.general
-let a = CommandLine.arguments
+let a = Array(CommandLine.arguments.dropFirst())
+let pb = NSPasteboard(name: NSPasteboard.Name(a[0]))
 switch a[1] {
-case "save": try! (pb.string(forType: .string) ?? "").write(toFile: a[2], atomically: true, encoding: .utf8)
-case "restore":
-    pb.clearContents(); pb.setString(try! String(contentsOfFile: a[2], encoding: .utf8), forType: .string)
+case "copy": pb.clearContents(); pb.setString(a[2], forType: .string)
+case "paste": print(pb.string(forType: .string) ?? "", terminator: "")
+case "release": pb.releaseGlobally()
 case "types": print((pb.types ?? []).map(\.rawValue).joined(separator: " "))
 case "concealed":
     pb.clearContents(); pb.setString(a[2], forType: .string)
@@ -60,8 +65,8 @@ case "image":
 default: break
 }
 EOF
-swiftc -O "$WORK/pb.swift" -o "$WORK/pb" 2>/dev/null
-"$WORK/pb" save "$WORK/clipboard.txt"
+swiftc -O "$WORK/pb.swift" -o "$WORK/pb-tool" 2>/dev/null
+pb() { "$WORK/pb-tool" "$PB_NAME" "$@"; }
 
 relay_pid=""
 if ! curl -fs "$RELAY/health" >/dev/null 2>&1; then
@@ -72,21 +77,24 @@ fi
 
 app_pid=""
 start_app() {
-  "$APP" "$@" >>"$WORK/app.log" 2>&1 &
+  "$APP" --debug-pasteboard "$PB_NAME" --debug-trace-busy "$@" >>"$WORK/app.log" 2>&1 &
   app_pid=$!
 }
 stop_app() {
   [ -n "$app_pid" ] && kill "$app_pid" 2>/dev/null && wait "$app_pid" 2>/dev/null || true
   app_pid=""
 }
+finished=""
 cleanup() {
   stop_app
-  [ "$fail" = 0 ] || cp "$WORK/app.log" "${TMPDIR:-/tmp}/clipway-e2e-app.log" 2>/dev/null || true
+  { [ "$fail" = 0 ] && [ -n "$finished" ]; } || cp "$WORK/app.log" "${TMPDIR:-/tmp}/clipway-e2e-app.log" 2>/dev/null || true
   [ -n "$relay_pid" ] && kill "$relay_pid" 2>/dev/null || true
-  "$WORK/pb" restore "$WORK/clipboard.txt" 2>/dev/null || true
+  "$WORK/pb-tool" "$PB_NAME" release 2>/dev/null || true
   rm -f "$HOME/Downloads/Clipway/e2e "*.pdf
   rmdir "$HOME/Downloads/Clipway" 2>/dev/null || true
   rm -rf "$WORK"
+  # A script that stops on an error would otherwise end with the status of this cleanup: success.
+  [ -n "$finished" ] || { echo "The test stopped before its end."; exit 1; }
 }
 trap cleanup EXIT
 
@@ -107,7 +115,7 @@ wait_log "link phoneOffline\\|link connected" 30 && ok "the Mac joined the chain
 "${CLIENT[@]}" listen "${PHONE[@]}" --json --timeout 12 >"$WORK/listen1.json" 2>&1 &
 listener=$!
 sleep 1.5
-printf 'From the Mac: café ☕ 👋' | pbcopy
+pb copy 'From the Mac: café ☕ 👋'
 sleep 2.5
 kill "$listener" 2>/dev/null || true
 wait "$listener" 2>/dev/null || true
@@ -119,7 +127,7 @@ wait_log ": delivered" 5 && ok "Mac to phone: Delivered after the phone's ack" |
 before=$(grep -c "pasteboard changed" "$WORK/app.log" || true)
 "${CLIENT[@]}" send "${PHONE[@]}" --name "Test Pixel" --kind android --wait --timeout 10 "From the phone: naïve ✓" >/dev/null
 sleep 1
-[ "$(pbpaste)" = "From the phone: naïve ✓" ] && ok "phone to Mac: text on the pasteboard (pbpaste)" || ko "phone to Mac: pbpaste is '$(pbpaste)'"
+[ "$(pb paste)" = "From the phone: naïve ✓" ] && ok "phone to Mac: text on the pasteboard" || ko "phone to Mac: the pasteboard holds '$(pb paste)'"
 sleep 1
 after=$(grep -c "pasteboard changed" "$WORK/app.log" || true)
 [ "$before" = "$after" ] && ok "the received text was not sent back (no echo)" || ko "echo: the Mac saw its own write"
@@ -128,18 +136,18 @@ after=$(grep -c "pasteboard changed" "$WORK/app.log" || true)
 "${CLIENT[@]}" listen "${PHONE[@]}" --json --timeout 4 >"$WORK/listen3.json" 2>&1 &
 listener=$!
 sleep 1.5
-"$WORK/pb" concealed "a password from a password manager"
+pb concealed "a password from a password manager"
 wait "$listener" 2>/dev/null || true
 ! grep -q "password manager" "$WORK/listen3.json" && grep -q "marked as secret" "$WORK/app.log" \
   && ok "concealed content was not sent" || ko "concealed content left the Mac"
-head -c 70000 /dev/zero | tr '\0' 'x' | pbcopy
+pb copy "$(head -c 70000 /dev/zero | tr '\0' 'x')"
 wait_log "Too long to send" 5 && ok "a text over 64 KB is not sent, and the menu says why" || ko "no note for a text over 64 KB"
 
 # 4. Images both ways, directly (the phone needs to be online for the Mac to offer an image)
 "${CLIENT[@]}" listen "${PHONE[@]}" --json --timeout 8 --out "$WORK/phone" --loopback >"$WORK/listen4.json" 2>&1 &
 listener=$!
 sleep 1.5
-"$WORK/pb" image "$WORK/square.png"
+pb image "$WORK/square.png"
 for _ in $(seq 60); do grep -q '"type":"image"' "$WORK/listen4.json" 2>/dev/null && break; sleep 0.1; done
 kill "$listener" 2>/dev/null || true
 wait "$listener" 2>/dev/null || true
@@ -147,10 +155,10 @@ saved=$(jq -r 'select(.type=="image") | .saved' "$WORK/listen4.json" | head -1)
 [ -n "$saved" ] && [ "$(head -c 8 "$saved" | xxd -p)" = "89504e470d0a1a0a" ] && grep -q '"direct":true' "$WORK/listen4.json" \
   && ok "Mac to phone: image arrived directly as PNG" || ko "Mac to phone: image missing"
 wait_log "sent item .*: delivered" 5 && ok "Mac to phone: Delivered once the phone fetched it" || ko "no Delivered for the image"
-"$WORK/pb" image "$WORK/phone.png" teal
+pb image "$WORK/phone.png" teal
 "${CLIENT[@]}" send "${PHONE[@]}" --name "Test Pixel" --kind android --timeout 15 --file "$WORK/phone.png" --type image --mime image/png --loopback >/dev/null
 sleep 0.3
-types=$("$WORK/pb" types)
+types=$(pb types)
 [[ "$types" == *public.png* && "$types" == *public.tiff* ]] && ok "phone to Mac: image on the pasteboard (PNG and TIFF)" \
   || ko "phone to Mac: no image on the pasteboard (types: $types)"
 
@@ -178,15 +186,25 @@ file=$(jq -r 'select(.name=="pattern.bin") | .saved' "$WORK/listen6.json" | head
 expected=$(node -e 'const b=Buffer.alloc(3000000);for(let i=0;i<b.length;i++)b[i]=i%251;console.log(require("crypto").createHash("sha256").update(b).digest("hex"))')
 [ -n "$file" ] && [ "$(shasum -a 256 <"$file" | cut -d' ' -f1)" = "$expected" ] && ok "Mac to phone: 3 MB file arrived whole, directly" || ko "Mac to phone: file missing or different"
 [ "$(curl -fs "$RELAY/health" | jq .bytes)" -lt 10000 ] && ok "the relay held only short offers, never the file" || ko "the relay holds more than offers"
+grep -q "clipway: busy true" "$WORK/app.log" && ok "while a file is on its way the Mac is busy: no update installs by itself then" || ko "the Mac was never busy during a transfer"
 
 # 7. A file offered at an address the Mac cannot reach (no loopback, a private address nobody answers)
 out=$("${CLIENT[@]}" send "${PHONE[@]}" --name "Test Pixel" --kind android --timeout 30 --json --file "$WORK/e2e report.pdf" --type file --hosts 10.255.255.1 || true)
 [[ "$out" == *'"result":"unreachable"'* ]] && ok "unreachable: the Mac answered through the relay, the phone stopped" || ko "no unreachable reply ($out)"
-wait_log "Couldn't receive" 5 && ok "the Mac says it could not receive, and why" || ko "no note on the Mac"
+wait_log "direct transfer unreachable, waiting for it through the relay" 5 && ! grep -q "Couldn't receive" "$WORK/app.log" \
+  && ok "6 MB at most: the Mac says nothing yet, the phone sends it through the relay instead" || ko "the Mac did not wait for the relay"
+head -c 7000000 /dev/urandom >"$WORK/e2e large.pdf"
+out=$("${CLIENT[@]}" send "${PHONE[@]}" --name "Test Pixel" --kind android --timeout 30 --json --file "$WORK/e2e large.pdf" --type file --hosts 10.255.255.1 || true)
+[[ "$out" == *'"result":"unreachable"'* ]] && wait_log "Couldn't receive" 5 && ok "over 6 MB: the Mac says it could not receive, and why" || ko "no note on the Mac for a file over 6 MB ($out)"
 grep -q "link phoneOffline\|link connected" "$WORK/app.log" && ok "after a restart the Mac reconnects with the key from the Keychain" || ko "no reconnection"
 for _ in $(seq 50); do grep -q "menu: Quit Clipway" "$WORK/app.log" && break; sleep 0.1; done
 grep -q "menu: From the phone: naïve ✓" "$WORK/app.log" && grep -q "menu: Send a file…" "$WORK/app.log" \
   && ok "the menu lists the history, read back encrypted after the restart" || ko "the menu or the history is wrong"
+
+# 10. Everything arrived or was given up: nothing holds an update back any more.
+for _ in $(seq 50); do [ "$(grep "clipway: busy " "$WORK/app.log" | tail -1)" = "clipway: busy false" ] && break; sleep 0.1; done
+[ "$(grep "clipway: busy " "$WORK/app.log" | tail -1)" = "clipway: busy false" ] && ok "once everything arrived, the Mac is no longer busy" \
+  || ko "the Mac stays busy after the transfers: no update would install by itself"
 
 # 8. The phone erases the chain on the relay: the Mac stops at once and after a restart.
 "${CLIENT[@]}" erase "${PHONE[@]}" >/dev/null
@@ -213,4 +231,5 @@ security find-generic-password -s dev.sidali.clipway.debug -a history-key >/dev/
 security find-generic-password -s dev.sidali.clipway -a chain >/dev/null 2>&1 && ok "the installed Clipway's key was not touched" || echo "  (no installed Clipway key on this Mac)"
 
 echo "$pass passed, $fail failed"
+finished=1
 [ "$fail" = 0 ]

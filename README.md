@@ -104,7 +104,7 @@ Put a TLS proxy in front (Caddy, nginx and Traefik examples), keep client addres
 - **What the relay sees:** a random chain id, the time and size of each item, how many of your devices are connected, and your IP address while connected (never logged by the relay; on clip.sidali.dev the web server in front of it keeps IP addresses for 7 days). Not the content, file names or device names.
 - **The key is static.** Anyone with your 12 words can read what you send, including what they recorded earlier (no forward secrecy in version 1). If they leak, change the key (Mac: Settings, Change the key).
 - **Items waiting to leave the phone are kept in memory.** If Android stops Clipway before the relay has stored them, they stay "Sending" in history and you send them again.
-- **The Mac app is signed ad hoc** (no Apple Developer ID): macOS warns the first time you open it. Updates then install by themselves after a click ([docs/UPDATES.md](docs/UPDATES.md)).
+- **The Mac app is signed ad hoc** (no Apple Developer ID): macOS warns the first time you open it. Updates then install by themselves, when you are not using Clipway, checked against Clipway's update key ([docs/UPDATES.md](docs/UPDATES.md)).
 - **Not yet checked on a physical phone:** scanning the code with the camera, the password manager (Proton Pass), and a full day on battery.
 - English only.
 

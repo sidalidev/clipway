@@ -140,11 +140,14 @@ final class DirectTests: XCTestCase {
         h.hosts = ["127.0.0.1", "8.8.8.8"]
         XCTAssertEqual(Direct.fetch(keys: keys, head: h, debug: false) { _ in }, .unreachable)
         let server = Direct.Server(ttlMs: 100)
+        XCTAssertFalse(server.hasOffers)
         let box = Box()
         let item = C.randomId()
         _ = try server.offer(transfer: item, key: try Direct.transferKey(direct: keys.direct, transfer: item), content: Data(count: 10)) { box.set($0) }
+        XCTAssertTrue(server.hasOffers, "an offer is open: the phone may be fetching it")
         wait(for: [box.done], timeout: 5)
         XCTAssertEqual(box.outcome, .expired)
+        XCTAssertFalse(server.hasOffers)
         let box2 = Box()
         let item2 = C.randomId()
         _ = try server.offer(transfer: item2, key: try Direct.transferKey(direct: keys.direct, transfer: item2), content: Data(count: 10)) { box2.set($0) }
