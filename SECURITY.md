@@ -2,7 +2,7 @@
 
 ## Reporting a vulnerability
 
-The repository is not public yet. Please write to **contact@sidali.dev** with "Clipway security issue" in the subject, and do not post the issue anywhere public. You will get an answer within a week. Once the repository is public, GitHub's private vulnerability reporting will be the preferred channel. The apps' About screens have a "Report a security issue" button that opens the same address.
+Report it privately on GitHub: [Report a vulnerability](https://github.com/sidalidev/clipway/security/advisories/new), in the repository's Security tab. Or write to **contact@sidali.dev** with "Clipway security issue" in the subject. Please do not post the issue anywhere public. You will get an answer within a week. The apps' About screens have a "Report a security issue" button that opens the e-mail address.
 
 Include what an attacker can do, the steps to reproduce, and the version or commit.
 

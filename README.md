@@ -129,7 +129,7 @@ The relay is a single small program anyone can host, and both apps let you set i
 
 ## Security and privacy
 
-[SECURITY.md](SECURITY.md) (contact@sidali.dev until the repository is public), [PRIVACY.md](PRIVACY.md), [THREAT_MODEL.md](THREAT_MODEL.md), internal reviews in [docs/security](docs/security).
+[SECURITY.md](SECURITY.md) (private reports on GitHub, or contact@sidali.dev), [PRIVACY.md](PRIVACY.md), [THREAT_MODEL.md](THREAT_MODEL.md), internal reviews in [docs/security](docs/security).
 
 ## License
 
